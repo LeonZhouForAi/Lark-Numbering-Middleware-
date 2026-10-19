@@ -404,7 +404,12 @@ class RagService:
                     except Exception:
                         pass
 
-            context, citations = self._context(results)
+            expand_context = getattr(self.store, "expand_context", None)
+            context_results = (
+                expand_context(question, results, scope=scope)
+                if callable(expand_context) else results
+            )
+            context, citations = self._context(context_results)
             system_prompt = (
                 "你是公司内部知识库助手。仅依据资料回答，不得补造制度、金额、日期或审批人。"
                 "判断结果只能是 answerable、ambiguous 或 insufficient。"
