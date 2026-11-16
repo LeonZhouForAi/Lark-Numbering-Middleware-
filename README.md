@@ -266,6 +266,6 @@ python -m feishu_rag.sync --space-id 7678687286343273653 --db data/rag.sqlite3  
 - 缺少 API Key 时服务健康检查报配置不完整，且不会发起外部请求。
 - 回滚预检不修改数据库；带 `--execute` 才会创建独占备份并移除 v2 FTS。
 
-v0.9.0 开发候选发布状态：增加 IE UPPH、系列工时和料号工时精确查询，尚未部署生产；仍使用 SQLite（含 FTS5/BM25）和 `hybrid-v4`，没有引入向量数据库。FAQ 仅保存经过 PII 过滤的归一化意图、安全答案和资料特征；report 与日志不输出员工身份、答案或来源。
+代码版本为 **v0.9.2**：在 IE 精确查询基础上，增加口语化检索、同文档正文补充、品质提问指引与安全测试样本维护。仍使用 SQLite（含 FTS5/BM25）、`hybrid-v4` 和 `parser-v2`，没有引入向量数据库。详见 [版本说明](CHANGELOG.md) 和 [v0.9.2 更新与验证记录](docs/releases/v0.9.2.md)。2026-11-16 的阶段测试及部署核验已记录，但这些历史记录不等于服务实时状态或员工手机端业务验收。
 
 长连接适配器依赖 `lark-oapi==1.7.3` 的私有 ACK 契约。升级 SDK 必须显式修改锁定版本，并通过 `tests/test_lark_sdk_contract.py` 的真实 SDK 合约测试后才能发布。
