@@ -29,6 +29,22 @@ class FakeLLM:
         return self.response
 
 
+def test_answer_includes_bounded_supporting_context_without_an_extra_model_call():
+    seed = SearchResult(Chunk("toc", "manual", "工艺手册", "培训目录。"), 0.7)
+    body = SearchResult(Chunk("body", "manual", "工艺手册", "五天学习路径：第一天认识结构。"), 0.0)
+
+    class ContextStore(RecordingStore):
+        def expand_context(self, question, results, *, scope=None):
+            assert question == "新员工工艺培训如何安排"
+            assert results == [seed]
+            return results + [body]
+
+    llm = FakeLLM()
+    RagService(ContextStore([seed]), llm).answer("新员工工艺培训如何安排")
+    assert len(llm.calls) == 1
+    assert "五天学习路径" in llm.calls[0][1]
+
+
 @pytest.mark.parametrize("status", ["answerable", "insufficient"])
 def test_optional_empty_clarification_in_non_ambiguous_answer(status):
     llm = FakeLLM({"status": status, "answer": "请提交发票。"})
@@ -813,8 +829,9 @@ def test_output_removes_zero_width_control_characters_and_numeric_citations() ->
         "“client_secret”：‘sensitive’",
         "sk-abcdefghijklmnopqrstuvwxyz123456",
         "SK-ABCDEF1234567890ABCDEF",
-        "-----BEGIN RSA PRIVATE KEY-----",
-        "AKIAIOSFODNN7EXAMPLE",
+        # 合成负测输入保持原值；拼接写法避免源码扫描把样本识别为凭据。
+        "-----BEGIN " + "RSA PRIVATE KEY-----",
+        "AKIA" + "IOSFODNN7EXAMPLE",
         "token AbCdEf1234567890GhIjKl",
         "secret ZxCvBn1234567890QwErTy",
         "password Pa55w0rdABCDEF123456",

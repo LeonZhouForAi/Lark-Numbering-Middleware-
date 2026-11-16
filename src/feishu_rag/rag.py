@@ -41,6 +41,32 @@ _CAPABILITY_QUERY_RE = re.compile(
     r"|介绍一下你自己|自我介绍|使用帮助|帮助)"
 )
 
+QUALITY_GUIDE = (
+    "品质方面，你可以查询以下已收录资料：\n"
+    "• 来料检验：POL、FPC/FPCA/PCBA、铝铁框、灯条、膜材、导光板和 LCD 大板。\n"
+    "• 检验作业：IQC 来料、IPQC 过程、OQC 出货，以及 LCM 外观和电测。\n"
+    "• 异常处理：品质异常、客诉、不合格品与纠正措施。\n"
+    "• 试验与管理：可靠性试验、实验室管理、控制计划、文件控制、内审和管理评审。\n\n"
+    "可以这样问：\n"
+    "1. POL 检查环境\n"
+    "2. FPC 来料检验需要检查哪些项目？\n"
+    "3. LCM 外观检验有哪些要求？\n"
+    "4. 发现不合格品后怎么处理？\n"
+    "5. 可靠性试验有哪些要求？\n\n"
+    "请尽量写明物料、型号、工序或缺陷；复杂问题可一次问一个检验项目。"
+    "这里只是提问指引，不是具体检验结论；回答以已收录的现行资料为准，资料不足会说明。"
+)
+_QUALITY_GUIDE_QUERY_RE = re.compile(
+    r"(?:请问|你好|请)?(?:"
+    r"(?:品质|质量)(?:部|方面|相关)?(?:的)?(?:我)?(?:可以|能)?"
+    r"(?:问|查|查询|了解|知道)(?:什么|哪些|啥)(?:问题|内容|资料)?"
+    r"|(?:品质|质量)(?:部|方面|相关)?(?:的)?有(?:什么|哪些)(?:资料|内容|问题)?"
+    r"|(?:我|你)?(?:可以|能)?(?:问|查|查询|了解|知道)(?:哪些|什么)"
+    r"(?:品质|质量)(?:相关)?(?:的)?(?:问题|内容|资料)"
+    r"|有(?:哪些|什么)(?:品质|质量)(?:相关)?(?:的)?(?:资料|内容|问题)"
+    r"|(?:品质|质量)(?:指引|帮助|问题怎么问))"
+)
+
 _SOURCE_HEADING_RE = re.compile(
     r"(?im)^[ ]*(?:(?:#{1,6}|>|[-+*])[ ]*|\d+(?:[.)、])[ ]*)*"
     r"(?:\*\*|__)?[ ]*(?:"
@@ -307,6 +333,8 @@ class RagService:
         guide_query = re.sub(r"[\s，,。.!！?？]+", "", question)
         if _CAPABILITY_QUERY_RE.fullmatch(guide_query):
             return RagAnswer(CAPABILITY_GUIDE, [])
+        if _QUALITY_GUIDE_QUERY_RE.fullmatch(guide_query):
+            return RagAnswer(QUALITY_GUIDE, [])
         if self.exact_query_service is not None:
             exact_answer = self.exact_query_service.answer(question)
             if exact_answer is not None:
@@ -404,7 +432,12 @@ class RagService:
                     except Exception:
                         pass
 
-            context, citations = self._context(results)
+            expand_context = getattr(self.store, "expand_context", None)
+            context_results = (
+                expand_context(question, results, scope=scope)
+                if callable(expand_context) else results
+            )
+            context, citations = self._context(context_results)
             system_prompt = (
                 "你是公司内部知识库助手。仅依据资料回答，不得补造制度、金额、日期或审批人。"
                 "判断结果只能是 answerable、ambiguous 或 insufficient。"

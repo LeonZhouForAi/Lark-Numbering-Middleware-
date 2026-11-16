@@ -30,6 +30,17 @@ from .models import (
 
 _TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[a-z0-9_]+")
 _QUESTION_SHELLS = (
+    "为什么会产生",
+    "为什么会出现",
+    "应该怎么做",
+    "需要怎么做",
+    "有什么区别",
+    "有什么不同",
+    "有什么差别",
+    "是怎么回事",
+    "有啥区别",
+    "有何区别",
+    "该怎么做",
     "需要什么",
     "是什么",
     "有什么",
@@ -37,9 +48,18 @@ _QUESTION_SHELLS = (
     "请问",
     "有何",
     "哪些",
+    "为什么",
+    "为啥",
+    "怎么办",
     "怎么",
     "如何",
 )
+_REQUEST_PREFIX_RE = re.compile(
+    r"^(?:(?:请|麻烦)?(?:帮我|帮忙)(?:查询|查|看|介绍|解释|讲解)(?:一下)?|"
+    r"(?:我想|想)(?:了解|问)(?:一下)?|请问)[\s，,：:]*"
+)
+_QUESTION_SUFFIX_RE = re.compile(r"[呢啊呀嘛\s？?！!。]+$")
+_ARRANGEMENT_SUFFIX_RE = re.compile(r"(?:如何|怎么)安排$")
 _GENERIC_TERMS = ("流程", "制度", "规定", "办法")
 _GENERIC_RESIDUALS = frozenset({"这", "那", "呢", "都", "是", "有", "要", "吗", "么", "的", "了"})
 _QUERY_STOP_WORDS = frozenset({"and", "or", "not", "near"})
@@ -165,6 +185,9 @@ def _pretokenize(text: str) -> str:
 
 def _meaningful_query(query: str) -> str:
     cleaned = _normalize(query)
+    cleaned = _REQUEST_PREFIX_RE.sub("", cleaned)
+    cleaned = _QUESTION_SUFFIX_RE.sub("", cleaned)
+    cleaned = _ARRANGEMENT_SUFFIX_RE.sub("", cleaned)
     for shell in _QUESTION_SHELLS:
         cleaned = cleaned.replace(shell, " ")
     for generic in _GENERIC_TERMS:
@@ -898,7 +921,7 @@ class IndexStore:
         core_terms = _core_terms(query)
         if not core_terms:
             return []
-        terms = self._terms(query)
+        terms = self._terms(_meaningful_query(query))
         if not terms:
             return []
         row_sql = (
@@ -977,6 +1000,26 @@ class IndexStore:
             term: sum(term in document_terms for document_terms in normalized_documents)
             for term in core_terms
         }
+        # 连写概念会生成“员工|工艺”之间的“工工”等伪词。仅在左右
+        # 双字词都有当前范围内依据时忽略它；未知实体和边缘词仍保留。
+        boundary_terms: set[str] = set()
+        protected_terms: set[str] = set()
+        for part in re.findall(r"[\u4e00-\u9fff]+", _meaningful_query(query)):
+            for index in range(len(part) - 1):
+                term = part[index : index + 2]
+                if (
+                    not document_frequency.get(term, 0)
+                    and index > 0 and index + 2 < len(part)
+                    and document_frequency.get(part[index - 1 : index + 1], 0)
+                    and document_frequency.get(part[index + 1 : index + 3], 0)
+                ):
+                    boundary_terms.add(term)
+                else:
+                    protected_terms.add(term)
+        core_terms = [
+            term for term in core_terms
+            if term not in boundary_terms or term in protected_terms
+        ]
         rarity_weights = {
             term: 1.0 / max(document_frequency[term], 1) for term in core_terms
         }
@@ -1020,6 +1063,63 @@ class IndexStore:
                 results.append((rrf_score, SearchResult(chunk, confidence)))
         results.sort(key=lambda item: (-item[0], -item[1].score, item[1].chunk.id))
         return [result for _, result in results[:top_k]]
+
+    def expand_context(
+        self,
+        query: str,
+        results: list[SearchResult],
+        *,
+        scope: RetrievalScope | None = None,
+    ) -> list[SearchResult]:
+        """仅为首个已命中文档补充最多六段正文，不提升其检索置信度。"""
+        if not results:
+            return results
+        sql = (
+            "SELECT chunks.* FROM chunks JOIN documents "
+            "ON documents.source_id=chunks.source_id "
+            "WHERE chunks.source_id=? AND documents.lifecycle_state!='superseded'"
+        )
+        parameters: tuple[object, ...] = (results[0].chunk.source_id,)
+        if scope is not None and scope.allowed_space_ids is not None:
+            if not scope.allowed_space_ids:
+                return results
+            ids = tuple(sorted(scope.allowed_space_ids))
+            sql += f" AND documents.space_id IN ({','.join('?' for _ in ids)})"
+            parameters += ids
+        rows = self.connection.execute(sql, parameters).fetchall()
+        seen = {result.chunk.id for result in results}
+        terms = _core_terms(query)
+
+        def body_score(row: sqlite3.Row) -> int:
+            text = _normalize(row["content"])
+            score = sum(min(text.count(term), 3) for term in terms)
+            for line in row["content"].splitlines()[:8]:
+                if re.match(r"^\s*\d+(?:\.\d+)*[.、\s]", line):
+                    score += 3 * sum(term in _normalize(line) for term in terms)
+            return score
+
+        body_rows = sorted(rows, key=lambda row: (-body_score(row), row["id"]))
+        selected = [row for row in body_rows if row["id"] not in seen and body_score(row) > 0][:3]
+        seen.update(row["id"] for row in selected)
+        # PDF 工序卡常跨页：头部在命中页，原因表和详细步骤在后一页。
+        pages = [r.chunk.page for r in results if r.chunk.source_id == results[0].chunk.source_id]
+        for page in pages:
+            if page is None:
+                continue
+            for adjacent in (page + 1, page - 1):
+                for row in sorted(rows, key=lambda row: row["id"]):
+                    if len(selected) >= 6:
+                        break
+                    if row["page"] == adjacent and row["id"] not in seen:
+                        selected.append(row)
+                        seen.add(row["id"])
+        return results + [
+            SearchResult(Chunk(
+                row["id"], row["source_id"], row["title"], row["content"],
+                row["page"], row["section"], row["search_text"] or "",
+            ), 0.0)
+            for row in selected
+        ]
 
     def count_documents(self) -> int:
         return int(self.connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
