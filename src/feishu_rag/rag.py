@@ -6,11 +6,15 @@ import json
 import logging
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from .faq import FaqService
 from .exact_query import ExactQueryService
+from .fulltext import (
+    ATTACHMENT_MAX_BYTES, DIRECT_TEXT_MAX_BYTES, markdown_filename,
+    markdown_section, markdown_toc, parse_fulltext_request,
+)
 from .models import RetrievalScope, SearchResult
 from .store import IndexStore
 
@@ -139,6 +143,12 @@ class RagAnswer:
     text: str
     citations: list[Citation]
     status: str = "answerable"
+    markdown: str | None = None
+    filename: str = ""
+    document_source_id: str = ""
+    document_checksum: str = ""
+    knowledge_revision: int | None = None
+    document_scope: RetrievalScope | None = None
 
 
 @dataclass(frozen=True)
@@ -335,6 +345,9 @@ class RagService:
             return RagAnswer(CAPABILITY_GUIDE, [])
         if _QUALITY_GUIDE_QUERY_RE.fullmatch(guide_query):
             return RagAnswer(QUALITY_GUIDE, [])
+        fulltext_request = parse_fulltext_request(question)
+        if fulltext_request is not None:
+            return self._answer_fulltext(fulltext_request, scope)
         if self.exact_query_service is not None:
             exact_answer = self.exact_query_service.answer(question)
             if exact_answer is not None:
@@ -521,6 +534,66 @@ class RagService:
                 except Exception:
                     pass
             return RagAnswer(cleaned, citations)
+        return RagAnswer(UPDATING_ANSWER, [])
+
+    def _answer_fulltext(self, request, scope: RetrievalScope | None) -> RagAnswer:
+        for attempt in range(2):
+            try:
+                revision = self.store.knowledge_revision()
+                rows = self.store.fulltext_candidates(request.target, scope)
+                if not rows:
+                    answer = RagAnswer("未找到可访问的现行文档全文，请核对完整文档名或联系文控管理员。", [], "missing")
+                elif len(rows) > 1:
+                    titles = "\n".join(f"- {row['title'][:180]}" for row in rows[:10])
+                    answer = RagAnswer("匹配到多份现行文档，请选择一个完整文档名：\n" + titles, [], "ambiguous")
+                else:
+                    row = rows[0]
+                    markdown = row["markdown"]
+                    oversized = bool(markdown and len(markdown.encode("utf-8")) > ATTACHMENT_MAX_BYTES)
+                    unsafe = False
+                    if markdown and not oversized:
+                        safety_text = unicodedata.normalize("NFKC", markdown)
+                        compact = re.sub(r"[\s`*_\-\"'“”‘’「」『』]+", "", safety_text)
+                        unsafe = self._has_unsafe_secret(safety_text, compact)
+                    chapter_missing = False
+                    if markdown and not unsafe and not oversized and request.chapter is not None:
+                        section = markdown_section(markdown, request.chapter)
+                        if section is None:
+                            chapter_missing = True
+                        else:
+                            markdown = section
+                    if oversized:
+                        answer = RagAnswer("文档全文超过 30 MiB 附件上限，请联系管理员获取原文；未截断输出。", [], "insufficient")
+                    elif unsafe:
+                        answer = RagAnswer(UNSAFE_ANSWER, [], "insufficient")
+                    elif markdown is None or not markdown.strip():
+                        answer = RagAnswer("该文档尚未完成全文 Markdown 预处理，暂不能提供全文；请联系管理员重新入库。", [], "insufficient")
+                    elif chapter_missing:
+                        answer = RagAnswer("未能唯一匹配该章节，请从目录提供准确且唯一的章节标题：\n目录：\n" + markdown_toc(markdown), [], "ambiguous")
+                    else:
+                        warnings = json.loads(row["conversion_warnings"] or "[]")
+                        notice = ("转换提示：" + "；".join(warnings) + "\n\n") if warnings else ""
+                        if len(markdown.encode("utf-8")) <= DIRECT_TEXT_MAX_BYTES:
+                            answer = RagAnswer(notice + markdown, [])
+                        else:
+                            attachment_label = "章节正文" if request.chapter is not None else "全文"
+                            attachment_title = row["title"] + ("-" + request.chapter if request.chapter else "")
+                            answer = RagAnswer(
+                                row["title"] + "\n\n" + notice + attachment_label + "见 Markdown 附件。\n目录（最多 20 项）：\n" + markdown_toc(markdown),
+                                [], markdown=markdown, filename=markdown_filename(attachment_title),
+                            )
+                    if answer.status == "answerable":
+                        answer = replace(
+                            answer, document_source_id=row["source_id"],
+                            document_checksum=row["checksum"], knowledge_revision=revision,
+                            document_scope=scope,
+                        )
+                if self.store.knowledge_revision() == revision:
+                    return answer
+            except Exception as exc:
+                logger.warning("fulltext_read_failed error_type=%s", type(exc).__name__)
+            if attempt:
+                return RagAnswer(UPDATING_ANSWER, [])
         return RagAnswer(UPDATING_ANSWER, [])
 
     def _record_direct_hit(self, match) -> bool:

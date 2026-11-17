@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import logging
 import os
 import re
@@ -248,7 +249,94 @@ def _prepare_file(
         parser_version=parser_version,
         decision_reason=document_metadata.decision_reason,
         structured_facts=structured_facts,
+        markdown=(f"# {title}\n\n" + "\n\n".join(
+            (f"## {section.section or ('第 ' + str(section.page) + ' 页' if section.page else '正文')}\n\n"
+             + section.text) for section in sections
+        ) + "\n"),
+        conversion_warnings=(
+            ("正文来自文字/表格解析，图片及复杂图示尚未逐项核验。",)
+            if path.suffix.lower() in {".pdf", ".docx", ".xlsx"} else ()
+        ),
     )
+
+
+def _preconverted_checksum(path: Path, markdown: str, warnings: tuple[str, ...]) -> str:
+    return hashlib.sha256(
+        path.read_bytes() + b"\0markdown-v1\0" + markdown.encode("utf-8")
+        + repr(tuple(warnings)).encode("utf-8")
+    ).hexdigest()
+
+
+def _cached_preconverted_checksum(path: Path, root: Path, store: IndexStore) -> str | None:
+    row = store.connection.execute(
+        "SELECT d.checksum,m.markdown,m.conversion_warnings FROM documents d "
+        "JOIN document_markdown m ON m.source_id=d.source_id AND m.checksum=d.checksum "
+        "WHERE d.source_id=? AND d.parser_version='markdown-v1'",
+        (_local_source_id(root, path.relative_to(root).as_posix()),),
+    ).fetchone()
+    if row and _preconverted_checksum(path, row["markdown"], tuple(json.loads(row["conversion_warnings"]))) == row["checksum"]:
+        return row["checksum"]
+    return None
+
+
+def index_preconverted_document(
+    path: Path, root: Path, store: IndexStore, markdown: str,
+    warnings: tuple[str, ...] = (),
+) -> bool:
+    """接入离线转换正文，原件与 Markdown 共用一个来源，不重复索引。"""
+    path, root = Path(path).resolve(), Path(root).resolve()
+    relative = path.relative_to(root).as_posix()
+    if not markdown.strip():
+        raise ValueError("Markdown 正文不能为空")
+    if not all(isinstance(warning, str) for warning in warnings):
+        raise ValueError("转换警告必须为字符串")
+    source_id = _local_source_id(root, relative)
+    checksum = _preconverted_checksum(path, markdown, warnings)
+    metadata = extract_document_metadata(path.name)
+    peers = []
+    resolved = {source_id: metadata}
+    if metadata.document_code:
+        peers = list(store.connection.execute(
+            "SELECT d.*,v.decision_reason FROM documents d LEFT JOIN document_versions v "
+            "ON v.source_id=d.source_id WHERE d.document_code=? AND d.source_id!=?",
+            (metadata.document_code, source_id),
+        ))
+        resolved = resolve_lifecycle_states({
+            source_id: metadata,
+            **{row["source_id"]: DocumentMetadata(
+                row["document_code"] or None, row["document_version"] or None,
+                row["effective_date"] or None,
+            ) for row in peers},
+        })
+        metadata = resolved[source_id]
+    unchanged = store.document_checksum(source_id) == checksum
+    chunks = None if unchanged else tuple(chunk_text(
+        markdown.replace("\r\n", "\n").removeprefix(f"# {path.stem}\n\n"), source_id=source_id, title=path.stem,
+        max_chars=900, overlap=120,
+    ))
+    prepared = PreparedDocument(
+        source_id, path.stem, relative, checksum, chunks,
+        document_code=metadata.document_code or "",
+        document_version=metadata.document_version or "",
+        effective_date=metadata.effective_date or "",
+        lifecycle_state=metadata.lifecycle_state,
+        parser_version="markdown-v1", decision_reason=metadata.decision_reason,
+        structured_facts=(tuple(extract_structured_facts(path, source_id))
+                          if not unchanged and path.suffix.lower() == ".xlsx" else ()),
+        markdown=markdown, conversion_warnings=tuple(warnings),
+    )
+    updates = [prepared]
+    for row in peers:
+        state = resolved[row["source_id"]]
+        updates.append(PreparedDocument(
+            row["source_id"], row["title"], row["path"], row["checksum"], None,
+            space_id=row["space_id"], document_code=row["document_code"],
+            document_version=row["document_version"], effective_date=row["effective_date"],
+            lifecycle_state=state.lifecycle_state, parser_version=row["parser_version"],
+            decision_reason=state.decision_reason,
+        ))
+    updated, _ = store.apply_document_snapshot(updates)
+    return bool(updated)
 
 
 def index_file(
@@ -263,6 +351,9 @@ def index_file(
     parser_version: str = "parser-v2",
 ) -> bool:
     source_id = _local_source_id(root, path.relative_to(root).as_posix())
+    cached = _cached_preconverted_checksum(path, root, store)
+    if cached:
+        return False
     checksum = _file_checksum(
         path, enable_ocr, chunk_strategy_version, chunk_model, parser_version
     )
@@ -302,10 +393,15 @@ def index_directory(
         raise FileNotFoundError(f"local root is not a directory: {root_path}")
     prepared_updates: list[PreparedDocument] = []
     retained_source_ids: set[str] = set()
+    preconverted_paths = {row[0] for row in store.connection.execute(
+        "SELECT path FROM documents WHERE parser_version='markdown-v1' AND source_id LIKE ?",
+        (_local_source_id(root_path, "") + "%",),
+    )}
     supported_paths = [
         path
         for path in sorted(root_path.rglob("*"))
-        if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES
+        if path.is_file() and (path.suffix.lower() in SUPPORTED_SUFFIXES
+                              or path.relative_to(root_path).as_posix() in preconverted_paths)
     ]
     metadata_by_path = resolve_lifecycle_states(
         {
@@ -317,7 +413,8 @@ def index_directory(
         relative_path = path.relative_to(root_path).as_posix()
         metadata = metadata_by_path[relative_path]
         source_id = _local_source_id(root_path, relative_path)
-        checksum = _file_checksum(
+        cached_checksum = _cached_preconverted_checksum(path, root_path, store)
+        checksum = cached_checksum or _file_checksum(
             path, enable_ocr, chunk_strategy_version, chunk_model, parser_version
         )
         if store.document_checksum(source_id) == checksum:
@@ -332,7 +429,7 @@ def index_directory(
                     document_version=metadata.document_version or "",
                     effective_date=metadata.effective_date or "",
                     lifecycle_state=metadata.lifecycle_state,
-                    parser_version=parser_version,
+                    parser_version="markdown-v1" if cached_checksum else parser_version,
                     decision_reason=metadata.decision_reason,
                 )
             )

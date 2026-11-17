@@ -11,7 +11,7 @@ from .config import ConfigError, Settings
 from .faq import FaqService
 from .feishu_client import FeishuClient, FeishuReplyNotSentError
 from .llm import DeepSeekClient
-from .rag import RagService
+from .rag import RagService, UPDATING_ANSWER
 from .retry import RetryPolicy
 from .store import IndexStore
 
@@ -24,6 +24,17 @@ except ImportError:  # pragma: no cover - 本地无 FastAPI 时核心逻辑仍�
 
 
 RATE_LIMIT_ANSWER = "请求过于频繁，请稍后再试。"
+
+
+def _fulltext_is_current(answer: Any, store: Any) -> bool:
+    source_id = getattr(answer, "document_source_id", "")
+    if not source_id:
+        return getattr(answer, "markdown", None) is None
+    checker = getattr(store, "fulltext_snapshot_valid", None)
+    return callable(checker) and checker(
+        source_id, getattr(answer, "document_checksum", ""),
+        getattr(answer, "knowledge_revision", None), getattr(answer, "document_scope", None),
+    )
 
 
 def verify_signature(timestamp: str, nonce: str, body: str, encrypt_key: str, signature: str) -> bool:
@@ -146,6 +157,8 @@ def handle_event(
     per_minute = getattr(rag, "rate_limit_per_minute", 0)
     per_day = getattr(rag, "rate_limit_per_day", 0)
     status = "ok"
+    answer = None
+    file_key = None
     try:
         if per_minute or per_day:
             actor_id = _actor_id(event)
@@ -155,12 +168,19 @@ def handle_event(
             if not callable(claim_rate_limit):
                 raise RuntimeError("rate limiting requires a persistent store")
             if claim_rate_limit(actor_id, per_minute, per_day):
-                answer_text = rag.answer(question).text
+                answer = rag.answer(question)
+                answer_text = answer.text
             else:
                 answer_text = RATE_LIMIT_ANSWER
                 status = "rate_limited"
         else:
-            answer_text = rag.answer(question).text
+            answer = rag.answer(question)
+            answer_text = answer.text
+        markdown = getattr(answer, "markdown", None)
+        if markdown is not None:
+            file_key = feishu.upload_markdown(getattr(answer, "filename", "document.md"), markdown)
+        if not _fulltext_is_current(answer, store):
+            file_key, answer_text = None, UPDATING_ANSWER
     except Exception:
         release_owned_claim()
         raise
@@ -168,10 +188,19 @@ def handle_event(
     # 进程若在封口后崩溃会少回复，但不会让另一工作器重复发送。
     if token_fenced and not begin_message_reply(message_id, owner_token):
         return {"status": "superseded"}
+    reply_started = False
     try:
+        if not _fulltext_is_current(answer, store):
+            file_key, answer_text = None, UPDATING_ANSWER
+        if file_key is not None:
+            feishu.reply_file(message_id, file_key)
+            reply_started = True
         feishu.reply_text(message_id, answer_text)
     except FeishuReplyNotSentError:
-        release_owned_claim()
+        if reply_started:
+            complete_owned_claim()
+        else:
+            release_owned_claim()
         raise
     except Exception:
         complete_owned_claim()

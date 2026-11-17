@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import re
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -23,6 +26,18 @@ class FeishuReplyNotSentError(FeishuAPIError):
 
 
 Transport = Callable[[str, str, dict[str, str], dict[str, Any] | None, float], tuple[int, bytes]]
+FileTransport = Callable[[str, dict[str, str], bytes, float], tuple[int, bytes]]
+
+
+def _upload_transport(url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise FeishuAPIError("附件上传结果未确认") from exc
 
 
 class _FeishuNetworkError(RuntimeError):
@@ -57,6 +72,7 @@ class FeishuClient:
         transport: Transport | None = None,
         timeout: float = 20.0,
         retry_policy: RetryPolicy | None = None,
+        file_transport: FileTransport | None = None,
     ):
         self.app_id = app_id
         self._app_secret = app_secret
@@ -66,6 +82,9 @@ class FeishuClient:
         self._tenant_token = ""
         self._tenant_token_expires_at = 0.0
         self._tenant_token_lock = threading.Lock()
+        self._file_transport = file_transport or _upload_transport
+        self._markdown_keys: dict[str, str] = {}
+        self._markdown_lock = threading.Lock()
 
     def __repr__(self) -> str:
         return f"FeishuClient(app_id={self.app_id!r}, base_url={self.base_url!r})"
@@ -173,6 +192,59 @@ class FeishuClient:
             {"content": json.dumps({"text": text}, ensure_ascii=False), "msg_type": "text"},
             token=token,
             retryable=False,
+        )
+
+    def upload_markdown(self, filename: str, markdown: str) -> str:
+        """上传预处理后的正文，按文件名与内容缓存 IM file_key，不重新解析原件。"""
+        if (not filename.endswith(".md") or len(filename) > 180
+                or re.search(r'[\x00-\x1f/\\:*?"<>|]', filename)
+                or filename.startswith(".")):
+            raise ValueError("无效 Markdown 文件名")
+        body = markdown.encode("utf-8")
+        if not markdown.strip() or len(body) > 30 * 1024 * 1024:
+            raise ValueError("Markdown 文件为空或超过附件上限")
+        fingerprint = hashlib.sha256(filename.encode("utf-8") + b"\0" + body).hexdigest()
+        with self._markdown_lock:
+            if fingerprint in self._markdown_keys:
+                return self._markdown_keys[fingerprint]
+            token = self.tenant_access_token()
+            boundary = "hbw-" + uuid.uuid4().hex
+            payload = (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file_type"\r\n\r\nstream\r\n'
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file_name"\r\n\r\n{filename}\r\n'
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="document.md"\r\n'
+                'Content-Type: text/markdown; charset=utf-8\r\n\r\n'
+            ).encode("utf-8") + body + f"\r\n--{boundary}--\r\n".encode("ascii")
+            try:
+                status, raw = self._file_transport(
+                    self.base_url + "/open-apis/im/v1/files",
+                    {"Authorization": f"Bearer {token}",
+                     "Content-Type": f"multipart/form-data; boundary={boundary}"},
+                    payload, self.timeout,
+                )
+                data = json.loads(raw.decode("utf-8"))
+            except (OSError, ValueError, UnicodeDecodeError) as exc:
+                raise FeishuAPIError("附件上传失败或响应无效") from exc
+            if status >= 400 or not isinstance(data, dict) or data.get("code") != 0:
+                raise FeishuAPIError("飞书未确认附件上传成功")
+            response_data = data.get("data")
+            key = response_data.get("file_key") if isinstance(response_data, dict) else None
+            if not isinstance(key, str) or not key:
+                raise FeishuAPIError("附件上传缺少 file_key")
+            if len(self._markdown_keys) >= 64:
+                self._markdown_keys.clear()
+            self._markdown_keys[fingerprint] = key
+            return key
+
+    def reply_file(self, message_id: str, file_key: str) -> None:
+        try:
+            token = self.tenant_access_token()
+        except FeishuAPIError as exc:
+            raise FeishuReplyNotSentError("文件回复尚未发送：无法获取访问令牌") from exc
+        self._raw_request(
+            "POST", f"/open-apis/im/v1/messages/{message_id}/reply",
+            {"content": json.dumps({"file_key": file_key}), "msg_type": "file"},
+            token=token, retryable=False,
         )
 
     def list_wiki_nodes(

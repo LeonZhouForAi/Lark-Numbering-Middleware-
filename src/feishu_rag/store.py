@@ -26,6 +26,7 @@ from .models import (
     SearchResult,
     StructuredFact,
 )
+from .fulltext import CONVERTER_VERSION, matching_documents
 
 
 _TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[a-z0-9_]+")
@@ -155,6 +156,8 @@ class PreparedDocument:
     parser_version: str = ""
     decision_reason: str = "unique-or-unversioned"
     structured_facts: tuple[StructuredFact, ...] | None = None
+    markdown: str | None = None
+    conversion_warnings: tuple[str, ...] = ()
 
 
 def _normalize(text: str) -> str:
@@ -263,6 +266,15 @@ class IndexStore:
                     content TEXT NOT NULL,
                     page INTEGER,
                     section TEXT
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS document_markdown (
+                    source_id TEXT PRIMARY KEY REFERENCES documents(source_id) ON DELETE CASCADE,
+                    checksum TEXT NOT NULL,
+                    markdown TEXT NOT NULL,
+                    conversion_warnings TEXT NOT NULL DEFAULT '[]',
+                    converter_version TEXT NOT NULL
                 )
                 """,
                 "CREATE INDEX IF NOT EXISTS idx_chunks_source_id ON chunks(source_id)",
@@ -764,6 +776,7 @@ class IndexStore:
         self.connection.execute("BEGIN IMMEDIATE")
         try:
             updated = 0
+            scope_changed = False
             for prepared in updates:
                 row = self.connection.execute(
                     "SELECT d.checksum,d.space_id,d.document_code,d.document_version,"
@@ -774,11 +787,13 @@ class IndexStore:
                     (prepared.source_id,),
                 ).fetchone()
                 if row is not None and row[0] == prepared.checksum:
+                    changed = False
                     if prepared.space_id and row[1] != prepared.space_id:
                         self.connection.execute(
                             "UPDATE documents SET space_id = ? WHERE source_id = ?",
                             (prepared.space_id, prepared.source_id),
                         )
+                        scope_changed = True
                     stored_metadata = tuple(row[index] for index in range(2, 8))
                     desired_metadata = (
                         prepared.document_code,
@@ -815,7 +830,10 @@ class IndexStore:
                                 timestamp,
                             ),
                         )
-                        updated += 1
+                        changed = True
+                    if self._persist_markdown_in_transaction(prepared):
+                        changed = True
+                    updated += int(changed)
                     continue
                 if prepared.chunks is None:
                     raise ValueError("new or changed documents require chunks")
@@ -834,6 +852,7 @@ class IndexStore:
                     decision_reason=prepared.decision_reason,
                     structured_facts=prepared.structured_facts or (),
                 )
+                self._persist_markdown_in_transaction(prepared)
                 updated += 1
 
             deleted = 0
@@ -887,7 +906,7 @@ class IndexStore:
                         "UPDATE local_index_roots SET last_snapshot_at = ? WHERE root_key = ?",
                         (timestamp, local_root_hash),
                     )
-            if updated or deleted:
+            if updated or deleted or scope_changed:
                 revision_row = self.connection.execute(
                     "UPDATE knowledge_state SET revision = revision + 1, updated_at = ? "
                     "WHERE singleton_id = 1 RETURNING revision",
@@ -899,6 +918,71 @@ class IndexStore:
         except Exception:
             self.connection.rollback()
             raise
+
+    def _persist_markdown_in_transaction(self, prepared: PreparedDocument) -> bool:
+        if prepared.markdown is None:
+            return False
+        warnings = json.dumps(prepared.conversion_warnings, ensure_ascii=False)
+        desired = (prepared.checksum, prepared.markdown, warnings, CONVERTER_VERSION)
+        existing = self.connection.execute(
+            "SELECT checksum,markdown,conversion_warnings,converter_version "
+            "FROM document_markdown WHERE source_id=?", (prepared.source_id,),
+        ).fetchone()
+        if existing is not None and tuple(existing) == desired:
+            return False
+        self.connection.execute(
+            "INSERT INTO document_markdown(source_id,checksum,markdown,conversion_warnings,converter_version) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET "
+            "checksum=excluded.checksum,markdown=excluded.markdown,"
+            "conversion_warnings=excluded.conversion_warnings,converter_version=excluded.converter_version",
+            (prepared.source_id, *desired),
+        )
+        return True
+
+    def fulltext_candidates(
+        self, query: str, scope: RetrievalScope | None = None,
+    ) -> list[sqlite3.Row]:
+        """Read current metadata and checksum-matching Markdown in one snapshot."""
+        allowed = None if scope is None else scope.allowed_space_ids
+        if allowed is not None and not allowed:
+            return []
+        sql = (
+            "SELECT d.source_id,d.title,d.document_code,d.checksum,m.markdown,"
+            "m.conversion_warnings,m.converter_version FROM documents d "
+            "LEFT JOIN document_markdown m ON m.source_id=d.source_id AND m.checksum=d.checksum "
+            "WHERE d.lifecycle_state='current'"
+        )
+        parameters = ()
+        if allowed is not None:
+            parameters = tuple(sorted(allowed))
+            sql += " AND d.space_id IN (" + ",".join("?" for _ in parameters) + ")"
+        sql += " ORDER BY d.title,d.source_id"
+        return matching_documents(query, self.connection.execute(sql, parameters).fetchall())
+
+    def fulltext_snapshot_valid(
+        self, source_id: str, checksum: str, revision: int,
+        scope: RetrievalScope | None = None,
+    ) -> bool:
+        """Fence delivery against a changed, deleted, stale or inaccessible source."""
+        if type(revision) is not int:
+            return False
+        allowed = None if scope is None else scope.allowed_space_ids
+        if allowed is not None and not allowed:
+            return False
+        sql = (
+            "SELECT 1 FROM documents d JOIN document_markdown m "
+            "ON m.source_id=d.source_id AND m.checksum=d.checksum "
+            "JOIN knowledge_state k ON k.singleton_id=1 "
+            "WHERE d.source_id=? AND d.checksum=? AND d.lifecycle_state='current' "
+            "AND k.revision=? AND NOT EXISTS(SELECT 1 FROM document_versions v "
+            "WHERE v.source_id=d.source_id AND v.lifecycle_state!='current')"
+        )
+        parameters: tuple = (source_id, checksum, revision)
+        if allowed is not None:
+            spaces = tuple(sorted(allowed))
+            sql += " AND d.space_id IN (" + ",".join("?" for _ in spaces) + ")"
+            parameters += spaces
+        return self.connection.execute(sql, parameters).fetchone() is not None
 
     @staticmethod
     def _terms(query: str) -> list[str]:
