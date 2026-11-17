@@ -1,15 +1,38 @@
 """验证预处理正文；可显式测试 IM 上传，但绝不向员工发消息。"""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import sqlite3
 import time
+import tempfile
 from pathlib import Path
 
 from feishu_rag.config import Settings
 from feishu_rag.feishu_client import FeishuClient
 from feishu_rag.rag import RagService
 from feishu_rag.store import IndexStore
+
+
+@contextmanager
+def readonly_snapshot(path):
+    """生产库只读打开，初始化和迁移仅作用于临时的一致性备份。"""
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    with tempfile.TemporaryDirectory(prefix="rag-fulltext-check-") as temporary:
+        copy = Path(temporary) / "snapshot.sqlite3"
+        source = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        destination = sqlite3.connect(copy)
+        try:
+            source.backup(destination)
+        finally:
+            source.close()
+            destination.close()
+        store = IndexStore(copy)
+        try:
+            yield store
+        finally:
+            store.close()
 
 
 def main():
@@ -20,8 +43,9 @@ def main():
     parser.add_argument("--upload", action="store_true")
     args = parser.parse_args()
     entries = json.loads(args.manifest.read_text(encoding="utf-8"))["files"]
-    store = IndexStore(args.db)
-    try:
+    if not entries:
+        raise ValueError("清单没有待核验文档")
+    with readonly_snapshot(args.db) as store:
         rag = RagService(store, None)
         answers = []
         started = time.perf_counter()
@@ -64,8 +88,6 @@ def main():
         print(f"documents={store.count_documents()} chunks={store.count_chunks()} revision={store.knowledge_revision()}")
         assert store.connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         print("integrity=ok")
-    finally:
-        store.close()
 
 
 if __name__ == "__main__":
