@@ -94,11 +94,16 @@ def markdown_filename(title: str) -> str:
 def _markdown_headings(markdown: str) -> list[tuple[int, str, int]]:
     headings: list[tuple[int, str, int]] = []
     in_fence = False
+    has_slides = False
     offset = 0
     lines = markdown.splitlines(keepends=True)
     for index, line in enumerate(lines):
         if re.match(r"^\s*(?:```|~~~)", line):
             in_fence = not in_fence
+        slide = re.fullmatch(r"<!-- Slide number: ([1-9]\d*) -->\s*", line)
+        if slide and not in_fence:
+            headings.append((2, f"第{slide[1]}页", offset))
+            has_slides = True
         match = re.match(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$", line)
         if match and not in_fence:
             headings.append((len(match[1]), match[2], offset))
@@ -107,6 +112,8 @@ def _markdown_headings(markdown: str) -> list[tuple[int, str, int]]:
             if underline and not re.fullmatch(r"\s*[-=]+\s*", line):
                 headings.append((1 if underline[1][0] == "=" else 2, line.strip(), offset))
         offset += len(line)
+    if has_slides:
+        headings = [entry for entry in headings if entry[1].strip().casefold() != "notes:"]
     return headings
 
 

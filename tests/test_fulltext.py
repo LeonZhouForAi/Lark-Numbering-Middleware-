@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from feishu_rag.models import Chunk, RetrievalScope
+from feishu_rag.fulltext import markdown_section, markdown_toc
 from feishu_rag.rag import RagService, UNSAFE_ANSWER, UPDATING_ANSWER
 from feishu_rag.store import IndexStore, PreparedDocument
 
@@ -290,6 +291,22 @@ def test_missing_chapter_never_exposes_secret_heading_in_toc(store):
     assert "Abcd123456789" not in answer.text
     assert answer.markdown is None
     llm.complete_json.assert_not_called()
+
+
+def test_markitdown_slide_markers_produce_page_directory_not_repeated_notes():
+    body = "# report\n<!-- Slide number: 1 -->\nfirst\n### Notes:\nnote one\n<!-- Slide number: 2 -->\nsecond\n### Notes:\nnote two\n"
+    toc = markdown_toc(body)
+    assert "第1页" in toc and "第2页" in toc
+    assert "Notes" not in toc
+    assert "<!-- Slide number:" in body
+
+
+def test_markitdown_page_section_preserves_crlf_and_ignores_fenced_marker():
+    page = "<!-- Slide number: 3 -->\r\nthird page\r\n### Notes:\r\nnote\r\n```html\r\n<!-- Slide number: 99 -->\r\n```\r\nchild text\r\n"
+    body = "# report\r\n<!-- Slide number: 2 -->\r\nsecond\r\n" + page + "<!-- Slide number: 4 -->\r\nfourth\r\n"
+    assert markdown_section(body, "第3页") == page
+    assert "第99页" not in markdown_toc(body)
+    assert markdown_section(body, "第99页") is None
 
 
 @pytest.mark.parametrize("body", ["short\n", "内容" * 2000], ids=["short", "long"])

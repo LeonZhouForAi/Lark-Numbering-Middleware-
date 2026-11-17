@@ -12,6 +12,12 @@ function Save-Journal {
         (ConvertTo-Json -InputObject @($script:journal) -Depth 8), [Text.UTF8Encoding]::new($false))
 }
 foreach ($item in $manifest.files) {
+    $originalPath = Join-Path (Join-Path $Package 'documents') $item.source
+    $markdownPath = Join-Path $Package $item.markdown
+    if ((Get-FileHash -LiteralPath $originalPath -Algorithm SHA256).Hash.ToLower() -ne $item.source_sha256 -or
+        (Get-FileHash -LiteralPath $markdownPath -Algorithm SHA256).Hash.ToLower() -ne $item.markdown_sha256) {
+        throw 'Local source/Markdown differs from the manifest; stop before upload'
+    }
     $old = @($journal | Where-Object {$_.source -eq $item.source})
     if ($old.Count -gt 1) { throw 'Duplicate cloud journal entry' }
     if ($old.Count -eq 1) {

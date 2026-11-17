@@ -266,7 +266,7 @@ python -m feishu_rag.sync --space-id 7678687286343273653 --db data/rag.sqlite3  
 - 缺少 API Key 时服务健康检查报配置不完整，且不会发起外部请求。
 - 回滚预检不修改数据库；带 `--execute` 才会创建独占备份并移除 v2 FTS。
 
-代码版本为 **v0.10.0**：在 IE 精确查询、口语化检索和品质指引基础上，增加 Markdown 预处理缓存及全文直返。仍使用 SQLite（含 FTS5/BM25），没有引入向量数据库。普通原件解析沿用 `hybrid-v4/parser-v2`；离线转换正文使用 `markdown-v1` 来源指纹。详见 [版本说明](CHANGELOG.md)；历史测试或部署记录不等于服务实时状态或员工手机端业务验收。
+代码版本为 **v0.10.1**：在 IE 精确查询、口语化检索和品质指引基础上，增加 Markdown 预处理缓存及全文直返，PPT 可显示页目录并读取指定页。仍使用 SQLite（含 FTS5/BM25），没有引入向量数据库。普通原件解析沿用 `hybrid-v4/parser-v2`；离线转换正文使用 `markdown-v1` 来源指纹。详见 [版本说明](CHANGELOG.md)；历史测试或部署记录不等于服务实时状态或员工手机端业务验收。
 
 ### 完整正文与详细章节
 
@@ -276,5 +276,6 @@ python -m feishu_rag.sync --space-id 7678687286343273653 --db data/rag.sqlite3  
 - `scripts/prepare_markdown.py` 供本地离线转换使用（本次使用 `markitdown[docx,pptx,xlsx]==0.1.6`）；旧 Word 可先用 `scripts/convert_word_readonly.ps1` 导出 DOCX。生成清单经 `scripts/index_preconverted.py` 核对原件和正文哈希后入库。
 - 本次只为 7 份新资料建立全文缓存；旧文档尚无缓存时会明确提示，不用摘要代替原文。图像、箭头、缺陷照片和复杂图示不保证转成文字，正文内保留警告并提供原件核对路径。
 - 全文与普通检索共用来源、版本和访问范围。附件上传后、实际发送前再核对快照；文档更新/删除/撤权时不继续发送已过期的待发附件。凭据保护不会因全文请求而关闭。
+- 上述校验针对已经同步到索引的来源状态；未接入飞书在线文档事件，云端删除或撤权需先同步索引，不将本地快照检查当作云端实时权限事件处理。
 
 长连接适配器依赖 `lark-oapi==1.7.3` 的私有 ACK 契约。升级 SDK 必须显式修改锁定版本，并通过 `tests/test_lark_sdk_contract.py` 的真实 SDK 合约测试后才能发布。
