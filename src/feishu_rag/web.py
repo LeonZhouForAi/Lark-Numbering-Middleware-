@@ -5,13 +5,16 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 from typing import Any
 
+from .attachment_parse import parse_attachment, validate_filename
+from .attachment_tasks import ATTACHMENT_CONTROLS, AttachmentAnalysis, AttachmentAnswer, AttachmentWorkspace
 from .config import ConfigError, Settings
 from .faq import FaqService
-from .feishu_client import FeishuClient, FeishuReplyNotSentError
+from .feishu_client import FeishuAPIError, FeishuClient, FeishuReplyNotSentError
 from .llm import DeepSeekClient
-from .rag import RagService, UPDATING_ANSWER
+from .rag import RagAnswer, RagService, UPDATING_ANSWER
 from .retry import RetryPolicy
 from .store import IndexStore
 
@@ -24,9 +27,25 @@ except ImportError:  # pragma: no cover - 本地无 FastAPI 时核心逻辑仍�
 
 
 RATE_LIMIT_ANSWER = "请求过于频繁，请稍后再试。"
+ATTACHMENT_HELP = (
+    "附件资料助手：建议与我私聊，先上传附件，收到接收提示后，再发送需要生成的资料要求。"
+    "可连续上传最多5份；单份50 MiB、本次总计100 MiB，提取文本合计不超过60000字符。\n"
+    "支持PDF（最多60页）、DOCX、XLSX、PPTX（最多200页）、TXT/MD/CSV及PNG/JPG/WEBP文字OCR。"
+    "旧版Office请另存为新格式；DWG不处理。图片仅识别文字，不能代替视觉检验。\n"
+    "例：结合这些异常记录和已有经验，整理一份待验证的改善方案，列出缺失信息。\n"
+    "附件仅用于当前用户、当前聊天的本次任务，不自动进入知识库。任务创建后24小时失效；"
+    "发送“清空附件”或“结束本次任务”可清空。生成后再上传新附件会开始新任务。"
+    "群聊中的回复仍对群成员可见，任务隔离不等于群消息保密。资料均为待人工核对草稿。"
+)
 
 
-def _fulltext_is_current(answer: Any, store: Any) -> bool:
+def _fulltext_is_current(answer: Any, store: Any, workspace=None, actor=None, chat=None) -> bool:
+    task_id = getattr(answer, "task_id", "")
+    if task_id:
+        revision = getattr(answer, "library_revision", None)
+        return bool(workspace and workspace.task_snapshot_valid(
+            actor, chat, task_id, getattr(answer, "task_revision", None)
+        ) and (revision is None or store.knowledge_revision() == revision))
     source_id = getattr(answer, "document_source_id", "")
     if not source_id:
         return getattr(answer, "markdown", None) is None
@@ -51,8 +70,56 @@ def _message_text(message: dict[str, Any]) -> str | None:
         content = json.loads(message.get("content", "{}"))
     except (TypeError, ValueError):
         return None
-    text = content.get("text")
+    text = content.get("text") if isinstance(content, dict) else None
     return text.strip() if isinstance(text, str) and text.strip() else None
+
+
+def _message_attachment(message):
+    kind = message.get("message_type")
+    if kind not in {"file", "image"}:
+        return None
+    try:
+        content = json.loads(message.get("content", "{}"))
+    except (TypeError, ValueError):
+        content = {}
+    if not isinstance(content, dict):
+        content = {}
+    if kind == "image":
+        return "图片.png", content.get("image_key"), "image"
+    return content.get("file_name"), content.get("file_key"), "file"
+
+
+def _attachment_answer(workspace, actor, chat, message_id, attachment, feishu):
+    filename, key, kind = attachment
+    try:
+        validate_filename(filename)  # DWG/unsupported formats never reach download.
+        if not isinstance(key, str) or not key:
+            raise ValueError("附件信息不完整，请重新上传。")
+        reserved = workspace.begin_upload(actor, chat)
+        if reserved["file_count"] >= 5:
+            raise ValueError("本次任务最多接收5个附件，请先清空或结束任务。")
+        data = feishu.download_message_resource(message_id, key, kind)
+        if reserved["total_size"] + len(data) > 100 * 1024 * 1024:
+            raise ValueError("本次任务附件总量不得超过100 MiB。")
+        digest = hashlib.sha256(data).hexdigest()
+        cached = workspace.cached_material(actor, chat, digest)
+        parsed = None if cached else parse_attachment(filename, data)
+        snapshot = workspace.add_file(
+            actor, chat, message_id, filename, digest,
+            cached["text"] if cached else parsed.text,
+            cached["warnings"] if cached else parsed.warnings, len(data),
+            expected_task_id=reserved["id"],
+        )
+        warnings = cached["warnings"] if cached else parsed.warnings
+        text = (f"本次任务已接收{snapshot['file_count']}份附件。仅供你在本聊天的本次任务使用，不自动入库。"
+                "请继续上传，或直接说明希望生成、分析或修改什么资料。任务24小时后失效；可发送“清空附件”。")
+        if warnings:
+            text += "\n转换提示：" + "；".join(warnings)
+        return AttachmentAnswer(text, [], task_id=snapshot["id"], task_revision=snapshot["revision"])
+    except ValueError as exc:
+        return RagAnswer(str(exc), [])
+    except FeishuAPIError:
+        return RagAnswer("附件下载失败，未分析；请确认已发给本机器人并重新上传，或联系管理员检查应用权限。", [])
 
 
 def _actor_id(event: dict[str, Any]) -> str | None:
@@ -90,7 +157,8 @@ def handle_event(
         return {"status": "ignored"}
     message = event.get("message", {})
     question = _message_text(message)
-    if not question:
+    attachment = _message_attachment(message)
+    if not question and attachment is None:
         return {"status": "ignored"}
     message_id = message.get("message_id")
     if not isinstance(message_id, str) or not message_id:
@@ -159,27 +227,44 @@ def handle_event(
     status = "ok"
     answer = None
     file_key = None
+    actor_id = _actor_id(event)
+    chat_id = message.get("chat_id")
+    workspace = None
     try:
-        if per_minute or per_day:
-            actor_id = _actor_id(event)
+        allowed = True
+        trusted_control = (question in ATTACHMENT_CONTROLS and actor_id
+                           and isinstance(chat_id, str) and chat_id.strip())
+        if (per_minute or per_day) and not trusted_control and not (attachment is not None and actor_id is None):
             if actor_id is None:
                 raise ValueError("missing actor_id")
             claim_rate_limit = getattr(store, "claim_rate_limit", None)
             if not callable(claim_rate_limit):
                 raise RuntimeError("rate limiting requires a persistent store")
-            if claim_rate_limit(actor_id, per_minute, per_day):
-                answer = rag.answer(question)
-                answer_text = answer.text
-            else:
+            allowed = claim_rate_limit(actor_id, per_minute, per_day)
+            if not allowed:
                 answer_text = RATE_LIMIT_ANSWER
                 status = "rate_limited"
-        else:
-            answer = rag.answer(question)
+        if allowed:
+            if question == "附件怎么用":
+                answer = RagAnswer(ATTACHMENT_HELP, [])
+            elif attachment is not None or (actor_id and isinstance(chat_id, str) and chat_id.strip() and isinstance(store, IndexStore)):
+                if not actor_id or not isinstance(chat_id, str) or not chat_id.strip() or not isinstance(store, IndexStore):
+                    answer = RagAnswer("未取得可靠的用户身份或聊天标识，无法建立附件任务；请在飞书与本机器人私聊重试。", [])
+                else:
+                    workspace = AttachmentWorkspace(store)
+                    if attachment is not None:
+                        answer = _attachment_answer(workspace, actor_id, chat_id, message_id, attachment, feishu)
+                    elif len(question) > getattr(rag, "question_max_chars", 2000):
+                        answer = RagAnswer("要求过长，请缩短问题后重试；附件无需重复粘贴。", [])
+                    else:
+                        answer = AttachmentAnalysis(workspace, rag).answer(actor_id, chat_id, question, message_id)
+            if answer is None:
+                answer = rag.answer(question)
             answer_text = answer.text
         markdown = getattr(answer, "markdown", None)
         if markdown is not None:
             file_key = feishu.upload_markdown(getattr(answer, "filename", "document.md"), markdown)
-        if not _fulltext_is_current(answer, store):
+        if not _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
             file_key, answer_text = None, UPDATING_ANSWER
     except Exception:
         release_owned_claim()
@@ -190,11 +275,14 @@ def handle_event(
         return {"status": "superseded"}
     reply_started = False
     try:
-        if not _fulltext_is_current(answer, store):
+        if not _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
             file_key, answer_text = None, UPDATING_ANSWER
         if file_key is not None:
             feishu.reply_file(message_id, file_key)
             reply_started = True
+        if isinstance(answer, AttachmentAnswer):
+            # Model/upload text is data, not permission to notify chat members.
+            answer_text = re.sub(r"<\s*at\b", "＜at", answer_text, flags=re.I)
         feishu.reply_text(message_id, answer_text)
     except FeishuReplyNotSentError:
         if reply_started:

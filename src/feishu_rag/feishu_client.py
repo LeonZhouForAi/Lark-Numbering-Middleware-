@@ -27,6 +27,34 @@ class FeishuReplyNotSentError(FeishuAPIError):
 
 Transport = Callable[[str, str, dict[str, str], dict[str, Any] | None, float], tuple[int, bytes]]
 FileTransport = Callable[[str, dict[str, str], bytes, float], tuple[int, bytes]]
+ResourceTransport = Callable[[str, dict[str, str], float, int], tuple[int, bytes]]
+
+
+class _ResourceRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlparse(newurl).scheme != "https":
+            raise FeishuAPIError("附件下载跳转必须使用 HTTPS")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and urllib.parse.urlparse(newurl).hostname != urllib.parse.urlparse(req.full_url).hostname:
+            redirected.remove_header("Authorization")
+        return redirected
+
+
+def _resource_transport(url: str, headers: dict[str, str], timeout: float, limit: int) -> tuple[int, bytes]:
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.build_opener(_ResourceRedirect()).open(request, timeout=timeout) as response:
+            length = response.headers.get("Content-Length")
+            if length and int(length) > limit:
+                raise FeishuAPIError("附件超过下载上限")
+            body = response.read(limit + 1)
+            if len(body) > limit:
+                raise FeishuAPIError("附件超过下载上限")
+            return response.status, body
+    except urllib.error.HTTPError as exc:
+        return exc.code, b""
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        raise FeishuAPIError("消息附件下载失败，请稍后重新上传") from exc
 
 
 def _upload_transport(url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
@@ -73,6 +101,7 @@ class FeishuClient:
         timeout: float = 20.0,
         retry_policy: RetryPolicy | None = None,
         file_transport: FileTransport | None = None,
+        resource_transport: ResourceTransport | None = None,
     ):
         self.app_id = app_id
         self._app_secret = app_secret
@@ -85,6 +114,7 @@ class FeishuClient:
         self._file_transport = file_transport or _upload_transport
         self._markdown_keys: dict[str, str] = {}
         self._markdown_lock = threading.Lock()
+        self._resource_transport = resource_transport or _resource_transport
 
     def __repr__(self) -> str:
         return f"FeishuClient(app_id={self.app_id!r}, base_url={self.base_url!r})"
@@ -280,3 +310,25 @@ class FeishuClient:
         if status >= 400:
             raise FeishuAPIError(f"飞书文件下载失败（HTTP {status}）")
         return raw
+
+    def download_message_resource(self, message_id: str, file_key: str, resource_type: str = "file") -> bytes:
+        """Only fetch the resource from its received message, never a supplied URL."""
+        if resource_type not in {"image", "file"} or not message_id or not file_key:
+            raise ValueError("无效消息资源参数")
+        if any(len(value) > 512 or re.search(r"[\x00-\x20]", value) for value in (message_id, file_key)):
+            raise ValueError("消息资源标识无效")
+        url = (self.base_url + "/open-apis/im/v1/messages/" + urllib.parse.quote(message_id, safe="")
+               + "/resources/" + urllib.parse.quote(file_key, safe="") + "?type=" + resource_type)
+        limit = 50 * 1024 * 1024
+        status, body = self._resource_transport(
+            url, {"Authorization": f"Bearer {self.tenant_access_token()}"}, self.timeout, limit)
+        if not 200 <= status < 300 or not isinstance(body, bytes) or not body or len(body) > limit:
+            raise FeishuAPIError("飞书消息附件不可下载、为空或超过 50 MiB")
+        if body.lstrip().startswith(b"{") and len(body) < 65536:
+            try:
+                data = json.loads(body)
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and data.get("code") not in {None, 0} and "msg" in data:
+                raise FeishuAPIError("飞书返回附件接口错误，未将其作为资料分析")
+        return body

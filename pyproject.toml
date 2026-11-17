@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "feishu-rag-bot"
-version = "0.10.1"
+version = "0.11.0"
 description = "飞书机器人 + DeepSeek 的轻量 RAG 服务"
 requires-python = ">=3.14"
 dependencies = [
@@ -16,6 +16,7 @@ dependencies = [
   "pytesseract>=0.3.13,<1",
   "Pillow>=10,<13",
   "python-docx>=1.2,<2",
+  "python-pptx==1.0.2",
   "python-dotenv>=1,<2",
   "uvicorn[standard]>=0.30,<1",
 ]

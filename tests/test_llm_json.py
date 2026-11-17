@@ -46,6 +46,16 @@ def test_complete_json_rejects_invalid_json() -> None:
         client.complete_json("system", "user")
 
 
+def test_attachment_json_token_budget_is_explicit_and_bounded():
+    transport = FakeTransport()
+    client = DeepSeekClient("secret", transport=transport)
+    client.complete_json("system", "user", purpose="attachment_analysis", max_tokens=5000)
+    assert transport.payload["max_tokens"] == 5000
+    for value in (True, 0, -1, 8001, 1.5):
+        with pytest.raises((ValueError, DeepSeekError)):
+            client.complete_json("system", "user", max_tokens=value)
+
+
 @pytest.mark.parametrize("status", [401, 429, 500])
 def test_complete_json_preserves_http_error_categories(status: int) -> None:
     client = DeepSeekClient("secret", transport=FakeTransport(b"{}", status=status))

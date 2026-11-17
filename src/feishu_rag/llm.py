@@ -156,7 +156,10 @@ class DeepSeekClient:
         user_prompt: str,
         *,
         purpose: str = "chunking",
+        max_tokens: int = 2000,
     ) -> dict[str, Any]:
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 1 <= max_tokens <= 8000:
+            raise ValueError("max_tokens 超出允许范围")
         content = self._chat_completion(
             {
                 "model": self.model,
@@ -166,7 +169,7 @@ class DeepSeekClient:
                 ],
                 "stream": False,
                 "temperature": 0,
-                "max_tokens": 2000,
+                "max_tokens": max_tokens,
                 "thinking": {"type": "disabled"},
                 "response_format": {"type": "json_object"},
             },
