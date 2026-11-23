@@ -46,6 +46,20 @@ def test_complete_json_rejects_invalid_json() -> None:
         client.complete_json("system", "user")
 
 
+@pytest.mark.parametrize("finish", [b'"finish_reason":"length",', b'"finish_reason":"content_filter",', b''])
+def test_document_report_cannot_accept_unconfirmed_completion_even_if_json_parses(finish) -> None:
+    body = b'{"choices":[{' + finish + b'"message":{"content":"{\\\"sections\\\":{}}"}}]}'
+    client = DeepSeekClient("secret", transport=lambda *args: (200, body))
+    with pytest.raises(DeepSeekError, match="未确认完整结束"):
+        client.complete_json("system", "user", purpose="document_report")
+
+
+def test_document_report_accepts_transport_stop() -> None:
+    body = b'{"choices":[{"finish_reason":"stop","message":{"content":"{\\\"sections\\\":{}}"}}]}'
+    client = DeepSeekClient("secret", transport=lambda *args: (200, body))
+    assert client.complete_json("system", "user", purpose="document_report") == {"sections": {}}
+
+
 def test_attachment_json_token_budget_is_explicit_and_bounded():
     transport = FakeTransport()
     client = DeepSeekClient("secret", transport=transport)

@@ -201,6 +201,15 @@ class AttachmentWorkspace:
             row = self._current(owner, chat)
             return bool(row and row["id"] == task_id and type(revision) is int and row["revision"] == revision)
 
+    def finish_word_report(self, owner, chat, task_id, revision):
+        """Fence delivery and make the next upload start a separate case."""
+        with self._transaction():
+            row = self._current(owner, chat)
+            if row is None or row["id"] != task_id or type(revision) is not int or row["revision"] != revision:
+                return None
+            self.connection.execute("UPDATE task_private.attachment_tasks SET state='answered',revision=revision+1 WHERE id=?", (task_id,))
+            return revision + 1
+
     def cached_material(self, owner, chat, sha256):
         with self._transaction():
             row = self._current(owner, chat)

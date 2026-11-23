@@ -1,12 +1,15 @@
 import json
+from io import BytesIO
 from unittest.mock import patch
 
 import pytest
+from docx import Document
 
 from feishu_rag.attachment_parse import ParsedAttachment
 from feishu_rag.attachment_tasks import AttachmentWorkspace
+from feishu_rag.models import Chunk, RetrievalScope
 from feishu_rag.rag import RagAnswer, RagService
-from feishu_rag.store import IndexStore
+from feishu_rag.store import IndexStore, PreparedDocument
 from feishu_rag.web import handle_event
 
 
@@ -45,6 +48,12 @@ class Feishu:
             self.on_upload()
         return "file-output"
 
+    def upload_docx(self, filename, content):
+        self.files.append((filename, content))
+        if self.on_upload:
+            self.on_upload()
+        return "file-output"
+
     def reply_file(self, message, key):
         self.replies.append((message, key))
 
@@ -78,6 +87,17 @@ REPORT_HELP_CASE = "你会不会写报告，有没有这个功能，如果没有
 REPORT_CASE = "DEMO-025出现异响2PCS，不良为终检测试出现，不良率2.5%，需生成8D报告"
 
 
+def report_doc(feishu):
+    assert len(feishu.files) == 1 and feishu.files[0][0].endswith(".docx")
+    return Document(BytesIO(feishu.files[0][1]))
+
+
+def report_text(doc):
+    return "\n".join([p.text for p in doc.paragraphs] + [
+        "：".join(cell.text for cell in row.cells) for table in doc.tables for row in table.rows
+    ])
+
+
 @pytest.mark.parametrize("question", [REPORT_HELP_CASE, "你能写8D报告吗？", "有没有写报告的功能？"])
 def test_report_capability_explains_text_draft_without_upload(app, question):
     assert send(app, event("report-help", text=question)) == {"status": "ok"}
@@ -87,14 +107,17 @@ def test_report_capability_explains_text_draft_without_upload(app, question):
     assert app[1].calls == 0
 
 
-def test_text_generates_grounded_8d_without_upload_or_model(app):
+def test_text_delivers_complete_8d_word_report_without_asking_for_upload(app):
     store, llm, feishu, _ = app
     before = store.knowledge_revision()
     payload = event("typed-8d", text=REPORT_CASE)
     assert send(app, payload) == {"status": "ok"}
-    answer = feishu.replies[-1][1]
-    assert "8D 报告草稿｜待人工核对" in answer
-    assert [line[:2] for line in answer.splitlines() if line.startswith("D")] == [f"D{i}" for i in range(1, 9)]
+    doc = report_doc(feishu)
+    answer = report_text(doc)
+    assert "待人工核对" in answer
+    assert [p.text[:2] for p in doc.paragraphs if p.style.name == "Heading 1" and p.text.startswith("D")] == [f"D{i}" for i in range(9)]
+    assert len(doc.tables) >= 5
+    assert "复测" in answer and "在制品" in answer and "签核" in answer
     for raw in ("DEMO-025", "异响2PCS", "终检测试", "不良率2.5%"):
         assert raw in answer
     for pending in ("发生时间：待补充", "批次：待补充", "检验总数：待补充", "根因：待验证", "验证结果：待补充"):
@@ -103,24 +126,38 @@ def test_text_generates_grounded_8d_without_upload_or_model(app):
     assert store.knowledge_revision() == before
     assert store.connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 0
     assert AttachmentWorkspace(store).active("user-a", "chat-a") is None
-    assert feishu.downloads == feishu.files == [] and llm.calls == 0
+    assert feishu.downloads == [] and llm.calls == 0
+    assert feishu.replies[0] == ("typed-8d", "file-output")
+    assert "Word" in feishu.replies[-1][1] and "D1 团队" not in feishu.replies[-1][1]
     assert send(app, payload) == {"status": "duplicate"}
-    assert len(feishu.replies) == 1
+    assert len(feishu.replies) == 2 and len(feishu.files) == 1
 
 
 def test_text_report_can_start_with_request_and_keep_explicit_fields(app):
     send(app, event("typed-fields", text="请生成一份8D报告：批次：A-01；检验总数：50件；发现黑屏2件"))
-    answer = app[2].replies[-1][1]
+    answer = report_text(report_doc(app[2]))
     assert "批次：A-01" in answer and "检验总数：50件" in answer
     assert "发现黑屏2件" in answer and "发生时间：待补充" in answer
     assert app[1].calls == 0
 
 
+def test_explicit_request_for_detailed_8d_with_spacing_returns_word(app):
+    send(app, event("typed-detailed", text="演示样件黑屏1PCS，帮我生成一份详细的 Word 版 8D 报告"))
+    assert "演示样件黑屏1PCS" in report_text(report_doc(app[2]))
+    assert app[1].calls == 0
+
+
+def test_8d_report_keeps_unconfirmed_conditions_in_user_records(app):
+    send(app, event("unconfirmed-fact", text="终检黑屏2件，生成一份完整的Word版8D报告：是否同批次复现尚未确认"))
+    assert "是否同批次复现尚未确认" in report_text(report_doc(app[2]))
+    assert app[1].calls == 0
+
+
 def test_text_report_does_not_truncate_thousands_separators(app):
     send(app, event("typed-thousands", text="发现异响2台；检验总数：1,200台；生成8D报告"))
-    answer = app[2].replies[-1][1]
-    assert "  检验总数：1,200台" in answer
-    assert "  检验总数：1" not in answer.splitlines()
+    answer = report_text(report_doc(app[2]))
+    assert "检验总数：1,200台" in answer
+    assert "检验总数：1" not in answer.splitlines()
 
 
 @pytest.mark.parametrize("question", ["生成8D报告", "生成8D报告，谢谢"])
@@ -151,35 +188,37 @@ def test_text_report_ignores_and_preserves_unrelated_active_attachment(app, pref
     workspace = AttachmentWorkspace(store)
     before = workspace.add_file("user-a", "chat-a", "prior-upload", "旧资料.txt", "a" * 64, "不相关的旧附件", (), 21)
     send(app, event("typed-isolated", text=prefix + REPORT_CASE))
-    answer = feishu.replies[-1][1]
-    assert "8D 报告草稿｜待人工核对" in answer and "不相关的旧附件" not in answer
+    answer = report_text(report_doc(feishu))
+    assert "异响2PCS" in answer and "不相关的旧附件" not in answer
     assert workspace.active("user-a", "chat-a")["revision"] == before["revision"]
     assert llm.calls == 0
 
 
 def test_8d_capability_question_followed_by_explicit_request_uses_facts(app):
     send(app, event("help-and-draft", text="你能写8D报告吗？终检黑屏2件，生成8D报告"))
-    reply = app[2].replies[-1][1]
-    assert "8D 报告草稿｜待人工核对" in reply and "终检黑屏2件" in reply
+    reply = report_text(report_doc(app[2]))
+    assert "待人工核对" in reply and "终检黑屏2件" in reply
     assert "你能写8D报告吗" not in reply
     assert app[1].calls == 0
 
 
-def test_report_generated_from_explicit_current_attachment_keeps_old_route(app):
+def test_report_generated_from_explicit_current_attachment_returns_word(app):
     store, llm, feishu, _ = app
     AttachmentWorkspace(store).add_file("user-a", "chat-a", "prior-upload", "材料.txt", "a" * 64, "附件记录了待复测异常。", (), 36)
     send(app, event("attachment-8d", text="根据本次附件生成8D报告"))
-    assert llm.calls == 1 and "待人工核对" in feishu.replies[-1][1]
+    assert "附件记录了待复测异常" in report_text(report_doc(feishu))
+    assert llm.calls == 0 and "待人工核对" in feishu.replies[-1][1]
 
 
 def test_8d_draft_does_not_echo_mentions_or_credentials(app):
     send(app, event("mention-8d", text='黑屏1件 <at user_id="all">所有人</at>，需生成8D报告'))
     assert "<at" not in app[2].replies[-1][1]
-    assert "8D 报告草稿" in app[2].replies[-1][1]
+    assert "<at" not in report_text(report_doc(app[2]))
     secret = "D3m0" + "Only234"
     send(app, event("secret-8d", text=f"黑屏1件，密码={secret}，需生成8D报告"))
     assert secret not in app[2].replies[-1][1]
     assert "8D 报告草稿" not in app[2].replies[-1][1]
+    assert len(app[2].files) == 1
 
 
 def test_8d_draft_blocks_credential_with_invisible_separator(app):
@@ -188,6 +227,138 @@ def test_8d_draft_blocks_credential_with_invisible_separator(app):
     send(app, event("hidden-secret-8d", text=f"黑屏1件，{label}={secret}，生成8D报告"))
     assert secret not in app[2].replies[-1][1]
     assert "8D 报告草稿" not in app[2].replies[-1][1]
+    assert app[2].files == []
+
+
+def policy(store, *, space="quality", state="current"):
+    title = "品质异常处理培训"
+    text = "品质异常处理培训规定：先记录异常，再隔离同批次并通知品质部门；复核完成后才可放行。"
+    store.apply_document_snapshot([PreparedDocument(space, title, "policy.txt", "1",
+        (Chunk(space + "-chunk", space, title, text),), space_id=space, document_version="A1", lifecycle_state=state)])
+
+
+KB_REQUEST = "根据知识库资料，生成一份完整的品质异常处理培训报告"
+
+
+def chapter_response(system, user, **kwargs):
+    payload = json.loads(user)
+    assert kwargs["purpose"] == "document_report"
+    rows = payload["evidence"]
+    assert rows
+    quoted = next(line for line in reversed(rows[0]["text"].splitlines()) if line.strip())
+    return {"sections": {
+        name: {"paragraphs": [
+            "资料摘录：" + quoted,
+            "建议：保留异常登记、隔离台账和复核记录，按现行流程交由对应岗位核对，发现缺项先登记再补充。",
+        ], "references": [rows[0]["id"]]} for name in payload["chapters"]
+    }}
+
+
+def test_explicit_new_knowledge_report_delivers_expanded_word_sections(app):
+    store, llm, feishu, _ = app
+    policy(store)
+    before = store.knowledge_revision()
+    with patch.object(llm, "complete_json", side_effect=chapter_response) as model:
+        send(app, event("kb-report", text=KB_REQUEST))
+    doc = report_doc(feishu)
+    headings = [p.text for p in doc.paragraphs if p.style.name == "Heading 1"]
+    assert all(x in headings for x in ("摘要与适用范围", "资料依据与现状", "分析与风险", "建议与实施计划", "验证与复核", "待补充事项"))
+    assert "A1" in report_text(doc) and "复核完成后才可放行" in report_text(doc)
+    assert "Word" in feishu.replies[-1][1] and "复核完成后才可放行" not in feishu.replies[-1][1]
+    assert store.knowledge_revision() == before and 2 == model.call_count
+
+
+def test_knowledge_report_does_not_read_out_of_scope_or_old_version(app):
+    store, llm, _, rag = app
+    policy(store, space="private")
+    policy(store, space="allowed", state="superseded")
+    answer = rag.answer(KB_REQUEST, RetrievalScope(frozenset({"allowed"})))
+    assert answer.status in {"missing", "insufficient"}
+    assert "未生成完整报告" in answer.text and llm.calls == 0
+    assert not getattr(answer, "docx", None)
+
+
+@pytest.mark.parametrize("reason", ["sections", "bogus_ref", "invented_quote"])
+def test_incomplete_or_untraceable_knowledge_report_does_not_send_partial_word(app, reason):
+    policy(app[0])
+    def invalid(system, user, **kwargs):
+        result = chapter_response(system, user, **kwargs)
+        if reason == "sections":
+            result["sections"].pop(next(iter(result["sections"])))
+        elif reason == "bogus_ref":
+            next(iter(result["sections"].values()))["references"] = ["unlisted-99"]
+        else:
+            next(iter(result["sections"].values()))["paragraphs"][0] = "资料摘录：已对该生产线抽检一百批次，并且所有验证结果均为合格。"
+        return result
+    with patch.object(app[1], "complete_json", side_effect=invalid):
+        send(app, event("incomplete-report", text=KB_REQUEST))
+    assert not app[2].files and "未生成完整报告" in app[2].replies[-1][1]
+
+
+def test_knowledge_report_not_sent_if_version_changes_during_upload(app):
+    store, llm, feishu, _ = app
+    policy(store)
+    feishu.on_upload = lambda: policy(store, space="new")
+    with patch.object(llm, "complete_json", side_effect=chapter_response):
+        send(app, event("stale-report", text=KB_REQUEST))
+    assert len(feishu.files) == 1 and len(feishu.replies) == 1
+    assert "资料正在更新" in feishu.replies[-1][1]
+
+
+def test_attachment_report_cannot_use_other_users_materials(app):
+    workspace = AttachmentWorkspace(app[0])
+    workspace.add_file("user-a", "chat-a", "original", "资料.txt", "a" * 64, "不可跨用户使用", (), 18)
+    send(app, event("other-user", owner="user-b", text="根据本次附件生成8D报告"))
+    assert not app[2].files and "请先在当前聊天上传材料" in app[2].replies[-1][1]
+
+
+def test_attachment_report_not_sent_if_attachments_cleared_during_upload(app):
+    workspace = AttachmentWorkspace(app[0])
+    workspace.add_file("user-a", "chat-a", "original", "资料.txt", "a" * 64, "已记录复测异常", (), 18)
+    app[2].on_upload = lambda: workspace.clear("user-a", "chat-a")
+    send(app, event("cleared-draft", text="根据本次附件生成8D报告"))
+    assert len(app[2].files) == 1 and len(app[2].replies) == 1
+    assert "资料正在更新" in app[2].replies[-1][1]
+
+
+def test_attachment_word_delivery_finishes_task_before_next_upload(app):
+    workspace = AttachmentWorkspace(app[0])
+    previous = workspace.add_file("user-a", "chat-a", "original", "old.txt", "a" * 64, "旧案材料记录", (), 18)
+    send(app, event("word-report", text="根据本次附件生成8D报告"))
+    assert "旧案材料记录" in report_text(report_doc(app[2]))
+    assert workspace.active("user-a", "chat-a")["state"] == "answered"
+    next_upload = workspace.begin_upload("user-a", "chat-a")
+    assert next_upload["id"] != previous["id"] and next_upload["materials"] == []
+
+
+def test_word_upload_failure_does_not_claim_complete_delivery(app):
+    from feishu_rag.feishu_client import FeishuAPIError
+
+    with patch.object(app[2], "upload_docx", side_effect=FeishuAPIError("upload unavailable")):
+        send(app, event("failed-upload", text=REPORT_CASE))
+    assert len(app[2].replies) == 1 and "未完成交付" in app[2].replies[-1][1]
+    assert "D8" not in app[2].replies[-1][1]
+
+
+def test_named_source_must_exist_and_have_complete_prepared_text(app):
+    policy(app[0])
+    send(app, event("no-prepared-body", text="根据《品质异常处理培训》生成一份品质异常培训报告"))
+    assert not app[2].files and "指定资料未唯一匹配" in app[2].replies[-1][1]
+    assert app[1].calls == 0
+
+
+def test_named_source_report_uses_prepared_text_not_double_interpreted_as_fulltext(app):
+    store, llm, feishu, _ = app
+    store.apply_document_snapshot([PreparedDocument("named", "演示复核办法", "draft.txt", "revision-one",
+        (Chunk("named-content", "named", "演示复核办法", "普通索引摘要"),),
+        document_version="B2", markdown="# 演示复核办法\n复核完成后才可放行。")])
+    def model(system, user, **kwargs):
+        evidence = json.loads(user)["evidence"]
+        assert "复核完成后才可放行" in evidence[0]["text"] and "普通索引摘要" not in evidence[0]["text"]
+        return chapter_response(system, user, **kwargs)
+    with patch.object(llm, "complete_json", side_effect=model):
+        send(app, event("named-current", text="根据《演示复核办法》生成一份完整的复核报告"))
+    assert "演示复核办法｜版本 B2" in report_text(report_doc(feishu))
 
 
 def test_file_ack_then_prompt_generates_once_without_indexing(app):

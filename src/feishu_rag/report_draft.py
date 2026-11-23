@@ -4,7 +4,7 @@ import re
 
 
 REPORT_HELP = (
-    "可以根据你直接输入的异常情况整理 8D 报告草稿，无需上传附件。"
+    "可以根据你直接输入的异常情况生成完整的 8D Word 报告草稿，无需上传附件。"
     "请在同一条消息写明现象、发现环节和已知数据，再加「生成8D报告」。"
     "缺项标为待补充，根因和效果未确认则待验证，草稿需人工核对。\n"
     "也可以问我公司已收录的财务、采购、行政人事、品质和 IE 制度与标准；"
@@ -53,7 +53,7 @@ def parse_report_request(question: str) -> tuple[str, str] | None:
     command = _DRAFT.search(text)
     if not command:
         return ("help", "") if asks_capability else None
-    if any(not reference["excluded"] for reference in _ATTACHMENT_REFERENCE.finditer(text)):
+    if references_attachment(text):
         return None
     left = text[len(first_clause) if asks_capability else 0:command.start("command")].strip(_SEP + " \t")
     right = text[command.end("command"):].strip(_SEP + " \t")
@@ -62,8 +62,11 @@ def parse_report_request(question: str) -> tuple[str, str] | None:
     return "draft", "\n".join(part for part in (left, right) if part and not _COURTESY_ONLY.fullmatch(part))
 
 
-def render_report_draft(record: str) -> str:
-    record = record.translate(str.maketrans({"<": "＜", ">": "＞"}))
+def references_attachment(text: str) -> bool:
+    return any(not reference["excluded"] for reference in _ATTACHMENT_REFERENCE.finditer(text))
+
+
+def report_fields(record: str) -> list[tuple[str, str]]:
     # A comma between digits may be a thousands separator; copy it as-is.
     clauses = re.split(r"[，；;。\n]|(?<!\d),|,(?!\d)", record)
     fields = []
@@ -71,19 +74,5 @@ def render_report_draft(record: str) -> str:
         label = re.compile(rf"\s*(?:{'|'.join(names)})\s*[:：=]\s*(.+)")
         values = {match[1].strip() for clause in clauses if (match := label.fullmatch(clause))}
         value = next(iter(values)) if len(values) == 1 else "待补充"
-        fields.append(f"{names[0]}：{value or '待补充'}")
-    return "\n".join((
-        "8D 报告草稿｜待人工核对",
-        "仅整理本条消息提供的记录；未提供的字段不推算，未验证的结果不认定。",
-        "",
-        "D1 团队与分工：负责人、成员及职责待补充。",
-        "D2 问题描述（员工输入，未复核）：",
-        *(f"  {line}" for line in record.splitlines()),
-        *(f"  {field}" for field in fields),
-        "D3 临时围堵：隔离范围、措施、责任人和执行结果待补充；建议先确认受影响批次。",
-        "D4 根因分析：根因：待验证；分析过程和验证证据待补充。",
-        "D5 永久纠正措施：措施方案、责任人、完成期限和批准记录待补充。",
-        "D6 实施与效果验证：实施记录、验证条件和样本量待补充；验证结果：待补充。",
-        "D7 防止再发：标准更新、培训与横向排查情况待补充。",
-        "D8 结案：结案条件、审批人及日期待补充；本草稿不表示已结案。",
-    ))
+        fields.append((names[0], value or "待补充"))
+    return fields

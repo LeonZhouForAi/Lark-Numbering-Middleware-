@@ -126,7 +126,12 @@ class DeepSeekClient:
             if not isinstance(data, dict):
                 raise TypeError
             self._record_usage(data, purpose)
-            content = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            if not isinstance(choice, dict):
+                raise TypeError("模型选择项无效")
+            if purpose == "document_report" and choice.get("finish_reason") != "stop":
+                raise DeepSeekError("报告正文章节未确认完整结束")
+            content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise DeepSeekError("DeepSeek 返回了无法解析的结果") from exc
         if not isinstance(content, str) or not content.strip():

@@ -16,7 +16,12 @@ from .fulltext import (
     markdown_section, markdown_toc, parse_fulltext_request,
 )
 from .models import RetrievalScope, SearchResult
-from .report_draft import REPORT_HELP, REPORT_NEEDS_FACTS, parse_report_request, render_report_draft
+from .llm import DeepSeekError
+from .report_draft import REPORT_HELP, REPORT_NEEDS_FACTS, parse_report_request
+from .report_document import (
+    ReportEvidence, ReportIncomplete, ReportRequest, collect_report_evidence, parse_document_request,
+    plain as report_plain, render_eight_d, render_knowledge_report,
+)
 from .store import IndexStore
 
 
@@ -40,7 +45,7 @@ CAPABILITY_GUIDE = (
     "我会依据已收录资料回答，资料不足会说明，条件不清楚会请你补充。\n\n"
     "也可以先上传附件，再让我结合已有经验整理分析或资料草稿；附件仅用于你的本次任务，不自动入库。"
     "发送“附件怎么用”可查看格式、限制和清空方法。DWG暂不处理。\n"
-    "如果要写8D报告，在一条消息写入异常情况并加上“生成8D报告”即可，无需上传附件。"
+    "如果要写8D报告，在一条消息写入异常情况并加上“生成8D报告”，即可收到完整的 Word 草稿。"
 )
 _CAPABILITY_QUERY_RE = re.compile(
     r"(?:请问|请|你好)?(?:你(?:都)?(?:能|可以|会)(?:做(?:些)?什么|干什么|干啥|帮我做什么)"
@@ -153,6 +158,9 @@ class RagAnswer:
     document_checksum: str = ""
     knowledge_revision: int | None = None
     document_scope: RetrievalScope | None = None
+    docx: bytes | None = None
+    report_task_id: str = ""
+    report_task_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -345,19 +353,11 @@ class RagService:
         if len(question) > self.question_max_chars:
             return RagAnswer(f"问题过长，请精简到 {self.question_max_chars} 字以内。", [])
         report = parse_report_request(question)
-        if report is not None:
-            kind, records = report
-            if kind == "help":
-                return RagAnswer(REPORT_HELP, [])
-            records = "".join(c for c in records if c == "\n" or unicodedata.category(c) not in {"Cc", "Cf"}).strip()
-            if not records:
-                return RagAnswer(REPORT_NEEDS_FACTS, [], "ambiguous")
-            normalized = unicodedata.normalize("NFKC", records)
-            compact = re.sub(r"[\s`*_\-\"'“”‘’「」『』]+", "", normalized)
-            if (self._has_unsafe_secret(normalized, compact) or self._has_unsafe_url(normalized)
-                    or _MARKDOWN_LINK_RE.search(normalized) or _MARKDOWN_REFERENCE_RE.search(normalized)):
-                return RagAnswer("请移除异常描述中的凭据或链接后，再生成8D报告草稿。", [], "insufficient")
-            return RagAnswer(render_report_draft(records), [])
+        if report is not None and report[0] == "help":
+            return RagAnswer(REPORT_HELP, [])
+        document = parse_document_request(question)
+        if document is not None:
+            return self.answer_document(document, scope)
         guide_query = re.sub(r"[\s，,。.!！?？]+", "", question)
         if _CAPABILITY_QUERY_RE.fullmatch(guide_query):
             return RagAnswer(CAPABILITY_GUIDE, [])
@@ -553,6 +553,60 @@ class RagService:
                     pass
             return RagAnswer(cleaned, citations)
         return RagAnswer(UPDATING_ANSWER, [])
+
+    @staticmethod
+    def _unsafe_report_text(text: str) -> bool:
+        normalized = unicodedata.normalize("NFKC", report_plain(text))
+        compact = re.sub(r"[\s`*_\-\"'“”‘’「」『』]+", "", normalized)
+        return bool(RagService._has_unsafe_secret(normalized, compact) or RagService._has_unsafe_url(normalized)
+                    or _MARKDOWN_LINK_RE.search(normalized) or _MARKDOWN_REFERENCE_RE.search(normalized))
+
+    def answer_document(self, request: ReportRequest, scope: RetrievalScope | None = None,
+                        task: dict | None = None) -> RagAnswer:
+        if request.attachment and (not task or not task["materials"]):
+            return RagAnswer("未生成完整报告：请先在当前聊天上传材料，等助手确认接收后再要求生成报告。", [], "ambiguous")
+        records = report_plain(request.records)
+        materials = tuple(
+            report_plain(item["text"]) + ("\n转换提示：" + "；".join(item["warnings"]) if item["warnings"] else "")
+            for item in task["materials"]
+        ) if request.attachment and task else ()
+        if request.eight_d and not records and not materials:
+            return RagAnswer(REPORT_NEEDS_FACTS, [], "ambiguous")
+        if any(self._unsafe_report_text(text) for text in (request.instruction, *materials)):
+            return RagAnswer("未生成完整报告：请移除材料中的凭据或外链后再试。", [], "insufficient")
+        revision = self.store.knowledge_revision()
+        try:
+            evidence = collect_report_evidence(self.store, request, scope, self.min_relevance)
+            if any(self._unsafe_report_text(item.label + "\n" + item.text) for item in evidence):
+                raise ReportIncomplete("相关资料包含不能复制的字段或外链，请缩小范围")
+            if request.needs_knowledge and not evidence:
+                raise ReportIncomplete("未找到可访问且足够相关的现行资料，请指定资料名或补充材料")
+            if not request.eight_d and not evidence and not materials and not records:
+                raise ReportIncomplete("缺少明确报告主题或相关材料，请补充主题、用途或资料")
+            request = replace(request, records=records)
+            if request.eight_d:
+                document = render_eight_d(request, evidence, materials)
+                notice = "8D Word 报告草稿已生成为附件（D0–D8，待人工核对）。批次、影响范围、责任人、验证证据及签核请在正文核对或补充。"
+            else:
+                evidence += tuple(ReportEvidence(f"本次附件提取记录 {i}（未复核）", text) for i, text in enumerate(materials, 1))
+                if records:
+                    evidence += (ReportEvidence("员工文字记录（未复核）", records),)
+                if sum(len(item.text) for item in evidence) > 60000:
+                    raise ReportIncomplete("材料超出单份报告的处理范围，请按主题拆分")
+                document = render_knowledge_report(request, evidence, self.llm, self._unsafe_report_text)
+                notice = "完整 Word 报告草稿已生成为附件。内容与依据请人工核对；未确认的资料和数据见文末待补充事项。"
+            if len(document) > ATTACHMENT_MAX_BYTES:
+                raise ReportIncomplete("Word 文件超过单次附件上限，请缩小范围")
+        except ReportIncomplete as exc:
+            return RagAnswer("未生成完整报告：" + str(exc) + "。", [], "insufficient")
+        except DeepSeekError:
+            return RagAnswer("未生成完整报告：正文生成未完成，本次未发送部分文档。请稍后重试。", [], "insufficient")
+        if self.store.knowledge_revision() != revision:
+            return RagAnswer(UPDATING_ANSWER, [], "insufficient")
+        name = re.sub(r'[\x00-\x1f/\\:*?"<>|]', "_", report_plain(request.title)).strip(" .")[:80]
+        return RagAnswer(notice, [], filename=(name or "报告") + "（草稿）.docx", knowledge_revision=revision, docx=document,
+                         report_task_id=task["id"] if request.attachment and task else "",
+                         report_task_revision=task["revision"] if request.attachment and task else None)
 
     def _answer_fulltext(self, request, scope: RetrievalScope | None) -> RagAnswer:
         for attempt in range(2):

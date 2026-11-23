@@ -1,8 +1,10 @@
 import json
 import time
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
+from docx import Document
 
 from feishu_rag.feishu_client import FeishuClient, FeishuAPIError, FeishuReplyNotSentError
 from feishu_rag.rag import RagAnswer
@@ -43,6 +45,29 @@ def test_markdown_upload_is_cached_without_reextracting():
     assert len(calls) == 1
     assert "multipart/form-data" in calls[0][1]["Content-Type"]
     assert "# 完整正文\n内容".encode() in calls[0][2]
+
+
+def test_word_report_uses_im_multipart_with_original_docx_bytes_and_no_global_cache():
+    stream = BytesIO()
+    document = Document()
+    document.add_paragraph("报告正文")
+    document.save(stream)
+    data = stream.getvalue()
+    payloads = []
+
+    def transport(url, headers, payload, timeout):
+        assert url.endswith("/open-apis/im/v1/files")
+        assert "multipart/form-data" in headers["Content-Type"]
+        assert b'filename="document.docx"' in payload
+        assert b"application/vnd.openxmlformats-officedocument.wordprocessingml.document" in payload
+        assert "品质报告.docx".encode() in payload and data in payload
+        payloads.append(payload)
+        return 200, json.dumps({"code": 0, "data": {"file_key": f"word-{len(payloads)}"}}).encode()
+
+    client = FeishuClient("app", "secret", file_transport=transport)
+    client._tenant_token, client._tenant_token_expires_at = "cached", time.time() + 300
+    assert client.upload_docx("品质报告.docx", data) == "word-1"
+    assert client.upload_docx("品质报告.docx", data) == "word-2"
 
 
 @pytest.mark.parametrize("name,text", [("../x.md", "内容"), ("x\r\n.md", "内容"), ("x.md", "")])

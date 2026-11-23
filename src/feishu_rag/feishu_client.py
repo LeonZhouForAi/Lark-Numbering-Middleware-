@@ -237,34 +237,47 @@ class FeishuClient:
         with self._markdown_lock:
             if fingerprint in self._markdown_keys:
                 return self._markdown_keys[fingerprint]
-            token = self.tenant_access_token()
-            boundary = "hbw-" + uuid.uuid4().hex
-            payload = (
-                f'--{boundary}\r\nContent-Disposition: form-data; name="file_type"\r\n\r\nstream\r\n'
-                f'--{boundary}\r\nContent-Disposition: form-data; name="file_name"\r\n\r\n{filename}\r\n'
-                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="document.md"\r\n'
-                'Content-Type: text/markdown; charset=utf-8\r\n\r\n'
-            ).encode("utf-8") + body + f"\r\n--{boundary}--\r\n".encode("ascii")
-            try:
-                status, raw = self._file_transport(
-                    self.base_url + "/open-apis/im/v1/files",
-                    {"Authorization": f"Bearer {token}",
-                     "Content-Type": f"multipart/form-data; boundary={boundary}"},
-                    payload, self.timeout,
-                )
-                data = json.loads(raw.decode("utf-8"))
-            except (OSError, ValueError, UnicodeDecodeError) as exc:
-                raise FeishuAPIError("附件上传失败或响应无效") from exc
-            if status >= 400 or not isinstance(data, dict) or data.get("code") != 0:
-                raise FeishuAPIError("飞书未确认附件上传成功")
-            response_data = data.get("data")
-            key = response_data.get("file_key") if isinstance(response_data, dict) else None
-            if not isinstance(key, str) or not key:
-                raise FeishuAPIError("附件上传缺少 file_key")
+            key = self._upload_im_file(filename, body, "document.md", "text/markdown; charset=utf-8")
             if len(self._markdown_keys) >= 64:
                 self._markdown_keys.clear()
             self._markdown_keys[fingerprint] = key
             return key
+
+    def upload_docx(self, filename: str, body: bytes) -> str:
+        """Upload a generated Word file without sharing a cached key across chats."""
+        if (not filename.endswith(".docx") or len(filename) > 180
+                or re.search(r'[\x00-\x1f/\\:*?"<>|]', filename) or filename.startswith(".")):
+            raise ValueError("无效 Word 文件名")
+        if not isinstance(body, bytes) or not body.startswith(b"PK\x03\x04") or len(body) > 30 * 1024 * 1024:
+            raise ValueError("Word 文件无效或超过附件上限")
+        return self._upload_im_file(filename, body, "document.docx",
+                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+
+    def _upload_im_file(self, filename: str, body: bytes, part_name: str, mime_type: str) -> str:
+        token = self.tenant_access_token()
+        boundary = "hbw-" + uuid.uuid4().hex
+        payload = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file_type"\r\n\r\nstream\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file_name"\r\n\r\n{filename}\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{part_name}"\r\n'
+            f'Content-Type: {mime_type}\r\n\r\n'
+        ).encode("utf-8") + body + f"\r\n--{boundary}--\r\n".encode("ascii")
+        try:
+            status, raw = self._file_transport(
+                self.base_url + "/open-apis/im/v1/files",
+                {"Authorization": f"Bearer {token}", "Content-Type": f"multipart/form-data; boundary={boundary}"},
+                payload, self.timeout,
+            )
+            data = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError) as exc:
+            raise FeishuAPIError("附件上传失败或响应无效") from exc
+        if status >= 400 or not isinstance(data, dict) or data.get("code") != 0:
+            raise FeishuAPIError("飞书未确认附件上传成功")
+        response_data = data.get("data")
+        key = response_data.get("file_key") if isinstance(response_data, dict) else None
+        if not isinstance(key, str) or not key:
+            raise FeishuAPIError("附件上传缺少 file_key")
+        return key
 
     def reply_file(self, message_id: str, file_key: str) -> None:
         try:

@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import re
+from dataclasses import replace
 from typing import Any
 
 from .attachment_parse import parse_attachment, validate_filename
@@ -16,6 +17,7 @@ from .feishu_client import FeishuAPIError, FeishuClient, FeishuReplyNotSentError
 from .llm import DeepSeekClient
 from .rag import RagAnswer, RagService, UPDATING_ANSWER
 from .report_draft import parse_report_request
+from .report_document import parse_document_request
 from .retry import RetryPolicy
 from .store import IndexStore
 
@@ -41,6 +43,12 @@ ATTACHMENT_HELP = (
 
 
 def _fulltext_is_current(answer: Any, store: Any, workspace=None, actor=None, chat=None) -> bool:
+    if getattr(answer, "docx", None) is not None:
+        revision = getattr(answer, "knowledge_revision", None)
+        report_task = getattr(answer, "report_task_id", "")
+        return bool(type(revision) is int and store is not None and store.knowledge_revision() == revision
+                    and (not report_task or (workspace and workspace.task_snapshot_valid(
+                        actor, chat, report_task, getattr(answer, "report_task_revision", None)))))
     task_id = getattr(answer, "task_id", "")
     if task_id:
         revision = getattr(answer, "library_revision", None)
@@ -246,8 +254,17 @@ def handle_event(
                 answer_text = RATE_LIMIT_ANSWER
                 status = "rate_limited"
         if allowed:
+            document = (parse_document_request(question)
+                        if question and len(question) <= getattr(rag, "question_max_chars", 2000) else None)
             if question == "附件怎么用":
                 answer = RagAnswer(ATTACHMENT_HELP, [])
+            elif document is not None and document.attachment:
+                if actor_id and isinstance(chat_id, str) and chat_id.strip() and isinstance(store, IndexStore):
+                    workspace = AttachmentWorkspace(store)
+                task = workspace.active(actor_id, chat_id) if workspace else None
+                answer = rag.answer_document(document, task=task)
+            elif document is not None:
+                answer = rag.answer(question)
             elif (question and len(question) <= getattr(rag, "question_max_chars", 2000)
                     and parse_report_request(question) is not None):
                 answer = rag.answer(question)
@@ -266,7 +283,13 @@ def handle_event(
                 answer = rag.answer(question)
             answer_text = answer.text
         markdown = getattr(answer, "markdown", None)
-        if markdown is not None:
+        docx = getattr(answer, "docx", None)
+        if docx is not None and _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
+            try:
+                file_key = feishu.upload_docx(answer.filename, docx)
+            except FeishuAPIError:
+                answer_text = "Word 报告生成成功，但飞书未确认附件上传，本次未完成交付。请稍后重试。"
+        elif markdown is not None:
             file_key = feishu.upload_markdown(getattr(answer, "filename", "document.md"), markdown)
         if not _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
             file_key, answer_text = None, UPDATING_ANSWER
@@ -281,6 +304,12 @@ def handle_event(
     try:
         if not _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
             file_key, answer_text = None, UPDATING_ANSWER
+        if file_key is not None and docx is not None and answer.report_task_id:
+            updated = workspace.finish_word_report(actor_id, chat_id, answer.report_task_id, answer.report_task_revision)
+            if updated is None or not _fulltext_is_current(
+                replace(answer, report_task_revision=updated), store, workspace, actor_id, chat_id,
+            ):
+                file_key, answer_text = None, UPDATING_ANSWER
         if file_key is not None:
             feishu.reply_file(message_id, file_key)
             reply_started = True
