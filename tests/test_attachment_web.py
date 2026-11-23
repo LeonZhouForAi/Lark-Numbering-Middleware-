@@ -73,6 +73,123 @@ def send(app, payload):
     return handle_event(payload, app[3], app[2], "verify")
 
 
+REPORT_HELP_CASE = "你会不会写报告，有没有这个功能，如果没有，你的功能是什么"
+# Keep the screenshot's sentence structure without putting the real incident into Git.
+REPORT_CASE = "DEMO-025出现异响2PCS，不良为终检测试出现，不良率2.5%，需生成8D报告"
+
+
+@pytest.mark.parametrize("question", [REPORT_HELP_CASE, "你能写8D报告吗？", "有没有写报告的功能？"])
+def test_report_capability_explains_text_draft_without_upload(app, question):
+    assert send(app, event("report-help", text=question)) == {"status": "ok"}
+    answer = app[2].replies[-1][1]
+    assert "8D" in answer and "无需上传附件" in answer
+    assert "暂无依据" not in answer and "D1 团队" not in answer
+    assert app[1].calls == 0
+
+
+def test_text_generates_grounded_8d_without_upload_or_model(app):
+    store, llm, feishu, _ = app
+    before = store.knowledge_revision()
+    payload = event("typed-8d", text=REPORT_CASE)
+    assert send(app, payload) == {"status": "ok"}
+    answer = feishu.replies[-1][1]
+    assert "8D 报告草稿｜待人工核对" in answer
+    assert [line[:2] for line in answer.splitlines() if line.startswith("D")] == [f"D{i}" for i in range(1, 9)]
+    for raw in ("DEMO-025", "异响2PCS", "终检测试", "不良率2.5%"):
+        assert raw in answer
+    for pending in ("发生时间：待补充", "批次：待补充", "检验总数：待补充", "根因：待验证", "验证结果：待补充"):
+        assert pending in answer
+    assert "80件" not in answer and "确认根因" not in answer and "需生成8D报告" not in answer
+    assert store.knowledge_revision() == before
+    assert store.connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 0
+    assert AttachmentWorkspace(store).active("user-a", "chat-a") is None
+    assert feishu.downloads == feishu.files == [] and llm.calls == 0
+    assert send(app, payload) == {"status": "duplicate"}
+    assert len(feishu.replies) == 1
+
+
+def test_text_report_can_start_with_request_and_keep_explicit_fields(app):
+    send(app, event("typed-fields", text="请生成一份8D报告：批次：A-01；检验总数：50件；发现黑屏2件"))
+    answer = app[2].replies[-1][1]
+    assert "批次：A-01" in answer and "检验总数：50件" in answer
+    assert "发现黑屏2件" in answer and "发生时间：待补充" in answer
+    assert app[1].calls == 0
+
+
+def test_text_report_does_not_truncate_thousands_separators(app):
+    send(app, event("typed-thousands", text="发现异响2台；检验总数：1,200台；生成8D报告"))
+    answer = app[2].replies[-1][1]
+    assert "  检验总数：1,200台" in answer
+    assert "  检验总数：1" not in answer.splitlines()
+
+
+@pytest.mark.parametrize("question", ["生成8D报告", "生成8D报告，谢谢"])
+def test_8d_command_alone_asks_for_anomaly_instead_of_empty_draft(app, question):
+    send(app, event("empty-8d", text=question))
+    answer = app[2].replies[-1][1]
+    assert "请输入异常情况" in answer and "无需上传附件" in answer
+    assert "D1 团队" not in answer and app[1].calls == 0
+
+
+@pytest.mark.parametrize("question", [
+    "怎么写8D报告？", "8D报告的模板在哪里？", "不要生成8D报告", "8D报告是否需要写？",
+    "8D报告怎么写，能给我举例吗？", "请问生成8D报告的流程是什么？", "请完整输出《8D报告》",
+    "帮我修改这份8D报告", "只想查8D报告的流程，不需要生成8D报告",
+    "制度写着：生成8D报告；这个要求是什么意思？", "制度写着，生成8D报告；这个要求是什么意思？",
+])
+def test_8d_queries_and_negated_requests_do_not_generate(app, question):
+    send(app, event("knowledge-8d", text=question))
+    answer = app[2].replies[-1][1]
+    assert "8D 报告草稿｜待人工核对" not in answer and "请输入异常情况" not in answer
+
+
+@pytest.mark.parametrize("prefix", [
+    "", "不要用这些附件，", "无需使用本次附件，", "不要用我上传的附件，", "不要参考刚才上传的附件，",
+])
+def test_text_report_ignores_and_preserves_unrelated_active_attachment(app, prefix):
+    store, llm, feishu, _ = app
+    workspace = AttachmentWorkspace(store)
+    before = workspace.add_file("user-a", "chat-a", "prior-upload", "旧资料.txt", "a" * 64, "不相关的旧附件", (), 21)
+    send(app, event("typed-isolated", text=prefix + REPORT_CASE))
+    answer = feishu.replies[-1][1]
+    assert "8D 报告草稿｜待人工核对" in answer and "不相关的旧附件" not in answer
+    assert workspace.active("user-a", "chat-a")["revision"] == before["revision"]
+    assert llm.calls == 0
+
+
+def test_8d_capability_question_followed_by_explicit_request_uses_facts(app):
+    send(app, event("help-and-draft", text="你能写8D报告吗？终检黑屏2件，生成8D报告"))
+    reply = app[2].replies[-1][1]
+    assert "8D 报告草稿｜待人工核对" in reply and "终检黑屏2件" in reply
+    assert "你能写8D报告吗" not in reply
+    assert app[1].calls == 0
+
+
+def test_report_generated_from_explicit_current_attachment_keeps_old_route(app):
+    store, llm, feishu, _ = app
+    AttachmentWorkspace(store).add_file("user-a", "chat-a", "prior-upload", "材料.txt", "a" * 64, "附件记录了待复测异常。", (), 36)
+    send(app, event("attachment-8d", text="根据本次附件生成8D报告"))
+    assert llm.calls == 1 and "待人工核对" in feishu.replies[-1][1]
+
+
+def test_8d_draft_does_not_echo_mentions_or_credentials(app):
+    send(app, event("mention-8d", text='黑屏1件 <at user_id="all">所有人</at>，需生成8D报告'))
+    assert "<at" not in app[2].replies[-1][1]
+    assert "8D 报告草稿" in app[2].replies[-1][1]
+    secret = "D3m0" + "Only234"
+    send(app, event("secret-8d", text=f"黑屏1件，密码={secret}，需生成8D报告"))
+    assert secret not in app[2].replies[-1][1]
+    assert "8D 报告草稿" not in app[2].replies[-1][1]
+
+
+def test_8d_draft_blocks_credential_with_invisible_separator(app):
+    label = "密" + chr(0x200B) + "码"
+    secret = "D3m0" + "Only234"
+    send(app, event("hidden-secret-8d", text=f"黑屏1件，{label}={secret}，生成8D报告"))
+    assert secret not in app[2].replies[-1][1]
+    assert "8D 报告草稿" not in app[2].replies[-1][1]
+
+
 def test_file_ack_then_prompt_generates_once_without_indexing(app):
     store, llm, feishu, rag = app
     before = store.knowledge_revision()

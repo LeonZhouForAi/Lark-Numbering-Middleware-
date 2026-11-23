@@ -15,6 +15,7 @@ from .faq import FaqService
 from .feishu_client import FeishuAPIError, FeishuClient, FeishuReplyNotSentError
 from .llm import DeepSeekClient
 from .rag import RagAnswer, RagService, UPDATING_ANSWER
+from .report_draft import parse_report_request
 from .retry import RetryPolicy
 from .store import IndexStore
 
@@ -247,6 +248,9 @@ def handle_event(
         if allowed:
             if question == "附件怎么用":
                 answer = RagAnswer(ATTACHMENT_HELP, [])
+            elif (question and len(question) <= getattr(rag, "question_max_chars", 2000)
+                    and parse_report_request(question) is not None):
+                answer = rag.answer(question)
             elif attachment is not None or (actor_id and isinstance(chat_id, str) and chat_id.strip() and isinstance(store, IndexStore)):
                 if not actor_id or not isinstance(chat_id, str) or not chat_id.strip() or not isinstance(store, IndexStore):
                     answer = RagAnswer("未取得可靠的用户身份或聊天标识，无法建立附件任务；请在飞书与本机器人私聊重试。", [])

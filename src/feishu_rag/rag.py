@@ -16,6 +16,7 @@ from .fulltext import (
     markdown_section, markdown_toc, parse_fulltext_request,
 )
 from .models import RetrievalScope, SearchResult
+from .report_draft import REPORT_HELP, REPORT_NEEDS_FACTS, parse_report_request, render_report_draft
 from .store import IndexStore
 
 
@@ -38,7 +39,8 @@ CAPABILITY_GUIDE = (
     "查询数据时请写清产品系列、料号或工序；查询流程时请说明具体场景。"
     "我会依据已收录资料回答，资料不足会说明，条件不清楚会请你补充。\n\n"
     "也可以先上传附件，再让我结合已有经验整理分析或资料草稿；附件仅用于你的本次任务，不自动入库。"
-    "发送“附件怎么用”可查看格式、限制和清空方法。DWG暂不处理。"
+    "发送“附件怎么用”可查看格式、限制和清空方法。DWG暂不处理。\n"
+    "如果要写8D报告，在一条消息写入异常情况并加上“生成8D报告”即可，无需上传附件。"
 )
 _CAPABILITY_QUERY_RE = re.compile(
     r"(?:请问|请|你好)?(?:你(?:都)?(?:能|可以|会)(?:做(?:些)?什么|干什么|干啥|帮我做什么)"
@@ -342,6 +344,20 @@ class RagService:
             return RagAnswer("请输入要查询的问题。", [])
         if len(question) > self.question_max_chars:
             return RagAnswer(f"问题过长，请精简到 {self.question_max_chars} 字以内。", [])
+        report = parse_report_request(question)
+        if report is not None:
+            kind, records = report
+            if kind == "help":
+                return RagAnswer(REPORT_HELP, [])
+            records = "".join(c for c in records if c == "\n" or unicodedata.category(c) not in {"Cc", "Cf"}).strip()
+            if not records:
+                return RagAnswer(REPORT_NEEDS_FACTS, [], "ambiguous")
+            normalized = unicodedata.normalize("NFKC", records)
+            compact = re.sub(r"[\s`*_\-\"'“”‘’「」『』]+", "", normalized)
+            if (self._has_unsafe_secret(normalized, compact) or self._has_unsafe_url(normalized)
+                    or _MARKDOWN_LINK_RE.search(normalized) or _MARKDOWN_REFERENCE_RE.search(normalized)):
+                return RagAnswer("请移除异常描述中的凭据或链接后，再生成8D报告草稿。", [], "insufficient")
+            return RagAnswer(render_report_draft(records), [])
         guide_query = re.sub(r"[\s，,。.!！?？]+", "", question)
         if _CAPABILITY_QUERY_RE.fullmatch(guide_query):
             return RagAnswer(CAPABILITY_GUIDE, [])
