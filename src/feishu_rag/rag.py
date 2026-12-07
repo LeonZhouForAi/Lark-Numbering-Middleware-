@@ -577,6 +577,12 @@ class RagService:
         revision = self.store.knowledge_revision()
         try:
             evidence = collect_report_evidence(self.store, request, scope, self.min_relevance)
+            if request.eight_d and not request.named_sources:
+                evidence = tuple(
+                    ReportEvidence(item.label, "此节选未复制，请在现行原件中核对。")
+                    if self._unsafe_report_text(item.label + "\n" + item.text) else item
+                    for item in evidence if not self._unsafe_report_text(item.label)
+                )
             if any(self._unsafe_report_text(item.label + "\n" + item.text) for item in evidence):
                 raise ReportIncomplete("相关资料包含不能复制的字段或外链，请缩小范围")
             if request.needs_knowledge and not evidence:

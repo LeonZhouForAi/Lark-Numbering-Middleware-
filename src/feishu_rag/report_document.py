@@ -15,6 +15,7 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
 from .report_draft import parse_report_request, references_attachment, report_fields
+from .store import quality_part_numbers
 
 
 @dataclass(frozen=True)
@@ -40,15 +41,16 @@ class ReportIncomplete(ValueError):
 
 _SOURCE_PATTERN = re.compile(r"(?:依据|根据|基于|结合|利用|参考|按|用)\s*((?:《[^《》\n]{1,160}》\s*(?:[、，,和及]\s*)?){1,6})")
 _BASIS = r"(?:依据|根据|基于|结合|利用|参考|使用|按|用)"
+_EIGHT_D_TITLE = r"8\s*d\s*(?:品质异常处理\s*)?(?:Word\s*(?:版|格式)?\s*)?报告(?:\s*Word\s*(?:版|格式)?)?"
 _MAKE = re.compile(
     rf"(?:^|[，,；;。！？!?\n])\s*(?:(?:请问|请你|请|帮我|给我|麻烦|需要|需|想要|要)\s*){{0,3}}"
     rf"(?:(?P<basis>{_BASIS}[^；;。！？!?\n]{{1,110}}?)\s*)?"
     r"(?:生成|撰写|起草|拟写|编写|制作|出具|写|做)\s*(?:一份|一篇|一版|一个|份)?\s*"
     r"(?:(?:完整|详细|可编辑)(?:的)?\s*|Word\s*(?:版|格式)?\s*){0,3}"
-    r"(?P<title>《[^《》\n]{2,90}》|8\s*d\s*(?:品质异常处理)?报告|[^\s，,；;。！!？?：:\n]{0,60}?(?:报告|文档))"
+    rf"(?P<title>《[^《》\n]{{2,90}}》|{_EIGHT_D_TITLE}|[^\s，,；;。！!？?：:\n]{{0,60}}?(?:报告|文档))"
     r"(?:草稿|初稿)?(?:吧|一下)?\s*(?=$|[，,；;。！!？?：:\n])", re.I,
 )
-_EIGHT_D = re.compile(r"(?<![A-Za-z0-9])8\s*d\s*(?:品质异常处理)?报告", re.I)
+_EIGHT_D = re.compile(rf"(?<![A-Za-z0-9]){_EIGHT_D_TITLE}", re.I)
 _TITLE_GENERIC = {"报告", "文档", "完整报告", "完整文档"}
 _QUERY_BASIS_END = re.compile(r"(?:怎么|怎样|如何|是否|能不能|会不会)\s*$")
 _QUERY_FOLLOWUP = re.compile(r"(?:这个|该)?(?:要求|说法|术语|词)(?:是)?什么(?:意思|含义)(?:[？?。]|$)")
@@ -150,19 +152,27 @@ def collect_report_evidence(store, request: ReportRequest, scope, min_relevance:
             seen.add(row["source_id"])
             remaining -= len(text)
         return tuple(evidence)
-    query = "8D报告" if request.eight_d else request.title.removesuffix("报告").removesuffix("文档")
+    parts = quality_part_numbers(request.records) if request.eight_d else frozenset()
+    if request.eight_d:
+        query = "8D报告 " + request.records if len(parts) == 1 else "8D报告"
+    else:
+        query = request.title.removesuffix("报告").removesuffix("文档")
     if not query or request.title in _TITLE_GENERIC:
         return ()
-    results = store.search(query, top_k=6 if request.eight_d else 12, min_relevance=min_relevance, scope=scope)
+    limit = 24 if len(parts) == 1 else (6 if request.eight_d else 12)
+    results = store.search(query, top_k=limit, min_relevance=min_relevance, scope=scope)
     if not request.eight_d:
         results = store.expand_context(query, results, scope=scope)
     seen = set()
     for item in results:
         chunk = item.chunk
         label = metadata(chunk.source_id)
-        if not label or not chunk.content.strip() or chunk.id in seen:
+        if len(parts) == 1 and quality_part_numbers(chunk.title) != parts:
             continue
-        seen.add(chunk.id)
+        key = label if len(parts) == 1 else chunk.id
+        if not label or not chunk.content.strip() or key in seen:
+            continue
+        seen.add(key)
         text = chunk.content[:1000].rstrip()
         if len(text) < len(chunk.content.rstrip()):
             text += "\n（资料节选，未包含原文全部内容。）"
@@ -170,6 +180,8 @@ def collect_report_evidence(store, request: ReportRequest, scope, min_relevance:
             break
         evidence.append(ReportEvidence(f"{label}｜{chunk.location}（节选）", text))
         remaining -= len(text)
+        if request.eight_d and len(evidence) == 6:
+            break
     return tuple(evidence)
 
 

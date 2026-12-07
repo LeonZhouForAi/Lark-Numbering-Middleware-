@@ -186,6 +186,14 @@ def _pretokenize(text: str) -> str:
     return " ".join(_tokens(text))
 
 
+_QUALITY_PART_RE = re.compile(r"(?<![a-z0-9])(?:hjr)?([0-9]{6})d?(?![a-z0-9])")
+_QUALITY_QUERY_RE = re.compile(r"8\s*d|品质|质量|黑屏|暗影|不良|异常|测试|检验|控制计划|pfmea")
+
+
+def quality_part_numbers(text: str) -> frozenset[str]:
+    return frozenset(_QUALITY_PART_RE.findall(_normalize(text)))
+
+
 def _meaningful_query(query: str) -> str:
     cleaned = _normalize(query)
     cleaned = _REQUEST_PREFIX_RE.sub("", cleaned)
@@ -1010,7 +1018,7 @@ class IndexStore:
             return []
         row_sql = (
             "SELECT chunks.id,chunks.source_id,chunks.title,chunks.content,"
-            "chunks.page,chunks.section,chunks.search_text FROM chunks "
+            "chunks.page,chunks.section,chunks.search_text,documents.lifecycle_state FROM chunks "
             "JOIN documents ON documents.source_id = chunks.source_id"
         )
         conditions = ["documents.lifecycle_state != 'superseded'"]
@@ -1022,6 +1030,12 @@ class IndexStore:
         row_sql += " WHERE " + " AND ".join(conditions)
         rows = self.connection.execute(row_sql, scope_parameters).fetchall()
 
+        query_parts = quality_part_numbers(query) if _QUALITY_QUERY_RE.search(_normalize(query)) else frozenset()
+        same_part_ids = {
+            row["id"] for row in rows
+            if len(query_parts) == 1 and row["lifecycle_state"] == "current"
+            and quality_part_numbers(row["title"]) == query_parts
+        }
         candidate_limit = top_k * 4
         literal_scores: list[tuple[str, float]] = []
         for row in rows:
@@ -1033,9 +1047,9 @@ class IndexStore:
                 score += title.count(term) * 3.0
                 score += content.count(term)
                 score += search_text.count(term) * 0.75
-            if score:
+            if score or row["id"] in same_part_ids:
                 literal_scores.append((row["id"], score))
-        literal_scores.sort(key=lambda item: (-item[1], item[0]))
+        literal_scores.sort(key=lambda item: (item[0] not in same_part_ids, -item[1], item[0]))
         literal_ids = [chunk_id for chunk_id, _ in literal_scores[:candidate_limit]]
 
         fts_ids: list[str] = []
@@ -1134,6 +1148,10 @@ class IndexStore:
                 + 0.20 * float(phrase_match)
                 + 0.15 * rarity_coverage,
             )
+            # A verified title-level part match is applicable reference material
+            # even when it does not contain the symptom wording.
+            if chunk_id in same_part_ids:
+                confidence = max(confidence, 0.50)
             if confidence >= min_relevance:
                 chunk = Chunk(
                     row["id"],
@@ -1145,7 +1163,9 @@ class IndexStore:
                     row["search_text"] or "",
                 )
                 results.append((rrf_score, SearchResult(chunk, confidence)))
-        results.sort(key=lambda item: (-item[0], -item[1].score, item[1].chunk.id))
+        results.sort(key=lambda item: (
+            item[1].chunk.id not in same_part_ids, -item[0], -item[1].score, item[1].chunk.id,
+        ))
         return [result for _, result in results[:top_k]]
 
     def expand_context(

@@ -138,6 +138,55 @@ def test_text_report_can_start_with_request_and_keep_explicit_fields(app):
     answer = report_text(report_doc(app[2]))
     assert "批次：A-01" in answer and "检验总数：50件" in answer
     assert "发现黑屏2件" in answer and "发生时间：待补充" in answer
+
+
+def test_quality_search_prefers_exact_current_part_to_other_black_screen_case(app):
+    store = app[0]
+    fixtures = (
+        ("same", "HJR731024D 控制计划", "线前电测检查画面和功能。", "current"),
+        ("other", "731025 黑屏不良分析报告", "线前发现黑屏，执行黑屏判定和复测。", "current"),
+        ("near", "1731024 黑屏不良分析报告", "黑屏分析记录。", "current"),
+        ("old", "731024 黑屏历史控制计划", "黑屏。", "superseded"),
+    )
+    store.apply_document_snapshot([
+        PreparedDocument(key, title, key, key, (Chunk(key, key, title, body),),
+                         lifecycle_state=state)
+        for key, title, body, state in fixtures
+    ])
+    hits = store.search("731024 黑屏", top_k=4)
+    assert hits[0].chunk.source_id == "same"
+    assert all(item.chunk.source_id != "old" for item in hits)
+
+
+@pytest.mark.parametrize("command", ("请生成完整Word版8D报告", "请生成完整的8D Word报告", "需生成8D报告"))
+def test_text_eight_d_word_includes_same_part_not_other_part_case(app, command):
+    store = app[0]
+    fixtures = (
+        ("same", "HJR731024D 控制计划", "线前电测检查画面和功能。"),
+        ("other", "731025 黑屏不良分析报告", "8D报告记录黑屏根因和执行结果。"),
+    )
+    store.apply_document_snapshot([
+        PreparedDocument(key, title, key, key, (Chunk(key, key, title, body),))
+        for key, title, body in fixtures
+    ])
+    send(app, event("typed-part-8d", text=f"731024线前测试黑屏1PCS，不良率1%，{command}"))
+    answer = report_text(report_doc(app[2]))
+    assert "HJR731024D 控制计划" in answer
+    assert "731025 黑屏不良分析报告" not in answer
+    assert "根因：待验证" in answer and "100PCS" not in answer
+
+
+def test_automatic_8d_keeps_safe_title_without_copying_restricted_excerpt(app):
+    store = app[0]
+    title = "HJR731024D 控制计划"
+    reference = "黑屏复测详见 https://example.invalid/内部资料"
+    store.apply_document_snapshot([
+        PreparedDocument("same", title, "same", "same", (Chunk("same", "same", title, reference),))
+    ])
+    send(app, event("typed-8d-restricted", text="731024线前黑屏，需生成8D报告"))
+    answer = report_text(report_doc(app[2]))
+    assert title in answer
+    assert "example.invalid" not in answer
     assert app[1].calls == 0
 
 
