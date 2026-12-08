@@ -82,6 +82,50 @@ def send(app, payload):
     return handle_event(payload, app[3], app[2], "verify")
 
 
+@pytest.mark.parametrize("outcome", ["success", "parse_error", "cleared"])
+def test_ppt_review_waits_then_replies_to_original_question(app, outcome):
+    store, llm, feishu, _ = app
+    upload = event("ppt-upload", kind="file", filename="合成演示报告.pptx")
+    review = event("ppt-review", text="帮我识别报告哪里存在问题")
+
+    def while_downloading():
+        send(app, review)
+        assert llm.calls == 0
+        if outcome == "cleared":
+            send(app, event("ppt-clear", text="清空附件"))
+
+    feishu.on_download = while_downloading
+    with patch("feishu_rag.web.parse_attachment", return_value=ParsedAttachment("合成异常报告。", ()),
+               side_effect=ValueError("附件没有可用文本") if outcome == "parse_error" else None):
+        send(app, upload)
+    replies = [t for m, t in feishu.replies if m == "ppt-review"]
+    assert "正在处理" in replies[0] and "自动" in replies[0]
+    if outcome == "success":
+        assert len(replies) == 2 and "待复测异常" in replies[1] and llm.calls == 1
+        assert [m for m, _ in feishu.replies] == ["ppt-review", "ppt-upload", "ppt-review"]
+        assert send(app, review) == {"status": "duplicate"}
+        assert llm.calls == 1
+    elif outcome == "parse_error":
+        assert len(replies) == 2 and "未能完成" in replies[1] and llm.calls == 0
+    else:
+        assert len(replies) == 1 and llm.calls == 0
+    assert store.connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 0
+
+
+def test_deferred_ppt_review_claims_once_after_notice_even_if_upload_finishes_first(app):
+    store = app[0]
+    ws = AttachmentWorkspace(store)
+    task = ws.begin_upload("user-a", "chat-a", ppt_upload_id="upload-a")
+    assert ws.defer_ppt_review("user-b", "chat-a", "other-user", "审核报告") is None
+    assert ws.defer_ppt_review("user-a", "chat-b", "other-chat", "审核报告") is None
+    assert ws.defer_ppt_review("user-a", "chat-a", "review-a", "帮我识别报告哪里存在问题") == "queued"
+    assert ws.defer_ppt_review("user-a", "chat-a", "review-b", "审核报告") == "occupied"
+    assert ws.advance_ppt_review("user-a", "chat-a", upload_id="upload-a", revision=2) is None
+    claimed = ws.advance_ppt_review("user-a", "chat-a", review_id="review-a")
+    assert (claimed["task_id"], claimed["ready_revision"], claimed["review_id"]) == (task["id"], 2, "review-a")
+    assert ws.advance_ppt_review("user-a", "chat-a", review_id="review-a") is None
+
+
 REPORT_HELP_CASE = "你会不会写报告，有没有这个功能，如果没有，你的功能是什么"
 # Keep the screenshot's sentence structure without putting the real incident into Git.
 REPORT_CASE = "DEMO-025出现异响2PCS，不良为终检测试出现，不良率2.5%，需生成8D报告"

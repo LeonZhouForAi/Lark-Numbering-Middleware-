@@ -69,7 +69,7 @@ class AttachmentAnswer(RagAnswer):
 
 
 class AttachmentWorkspace:
-    """Own only three ephemeral SQL tables, with fixed creation-time expiry.
+    """Own ephemeral private SQL tables, with fixed creation-time expiry.
 
     Expiry and clear revoke application access and delete SQL rows. They do not
     promise forensic erasure of SQLite free pages, WAL files, or backups.
@@ -114,6 +114,12 @@ class AttachmentWorkspace:
                 "message_hash TEXT NOT NULL,task_revision INTEGER NOT NULL,library_revision INTEGER NOT NULL,"
                 "state TEXT NOT NULL CHECK(state IN ('running','succeeded','unknown','discarded','rejected')),"
                 "response_json TEXT NOT NULL DEFAULT '',PRIMARY KEY(task_id,message_hash))"
+            )
+            self.connection.execute(
+                "CREATE TABLE IF NOT EXISTS task_private.attachment_ppt_reviews ("
+                "upload_hash TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES attachment_tasks(id) ON DELETE CASCADE,"
+                "review_id TEXT NOT NULL DEFAULT '',prompt TEXT NOT NULL DEFAULT '',"
+                "noticed INTEGER NOT NULL DEFAULT 0,ready_revision INTEGER)"
             )
             self._cleanup()
 
@@ -178,7 +184,7 @@ class AttachmentWorkspace:
         )
         return task_id
 
-    def begin_upload(self, owner, chat):
+    def begin_upload(self, owner, chat, *, ppt_upload_id=None):
         """Reserve the task identity before downloading or parsing an upload."""
         with self._transaction():
             row = self._current(owner, chat)
@@ -187,7 +193,55 @@ class AttachmentWorkspace:
                     self.connection.execute("DELETE FROM task_private.attachment_tasks WHERE id=?", (row["id"],))
                 self._create_task(owner, chat)
                 row = self._current(owner, chat)
+            if ppt_upload_id:
+                self.connection.execute(
+                    "INSERT OR IGNORE INTO task_private.attachment_ppt_reviews(upload_hash,task_id) VALUES(?,?)",
+                    (self._hash(ppt_upload_id), row["id"]),
+                )
             return self._snapshot(row)
+
+    def defer_ppt_review(self, owner, chat, review_id, prompt):
+        with self._transaction():
+            task = self._current(owner, chat)
+            if not task or task["state"] != "collecting":
+                return None
+            row = self.connection.execute(
+                "SELECT upload_hash,review_id FROM task_private.attachment_ppt_reviews "
+                "WHERE task_id=? AND ready_revision IS NULL ORDER BY rowid DESC LIMIT 1",
+                (task["id"],),
+            ).fetchone()
+            if not row:
+                return None
+            if row["review_id"]:
+                return "queued" if row["review_id"] == review_id else "occupied"
+            self.connection.execute(
+                "UPDATE task_private.attachment_ppt_reviews SET review_id=?,prompt=? WHERE upload_hash=?",
+                (review_id, prompt, row["upload_hash"]),
+            )
+            return "queued"
+
+    def advance_ppt_review(self, owner, chat, *, upload_id=None, review_id=None, revision=None):
+        """Claim once, only after both the processing notice and upload outcome."""
+        with self._transaction():
+            task = self._current(owner, chat)
+            if not task:
+                return None
+            table = "task_private.attachment_ppt_reviews"
+            if upload_id:
+                key = self._hash(upload_id)
+                self.connection.execute(f"UPDATE {table} SET ready_revision=? WHERE task_id=? AND upload_hash=?",
+                                        (revision or 0, task["id"], key))
+            else:
+                self.connection.execute(f"UPDATE {table} SET noticed=1 WHERE task_id=? AND review_id=?",
+                                        (task["id"], review_id))
+            where, value = ("upload_hash=?", key) if upload_id else ("review_id=?", review_id)
+            row = self.connection.execute(
+                f"SELECT * FROM {table} WHERE task_id=? AND {where}", (task["id"], value),
+            ).fetchone()
+            if not row or row["ready_revision"] is None or (row["review_id"] and not row["noticed"]):
+                return None
+            self.connection.execute(f"DELETE FROM {table} WHERE upload_hash=?", (row["upload_hash"],))
+            return dict(row) if row["review_id"] else None
 
     def clear(self, owner, chat):
         with self._transaction():
@@ -408,9 +462,11 @@ class AttachmentAnalysis:
             return AttachmentAnswer(UPDATING_ANSWER, [])
         return answer
 
-    def answer(self, owner, chat, prompt, message_id, scope: RetrievalScope | None = None):
+    def answer(self, owner, chat, prompt, message_id, scope: RetrievalScope | None = None, *, expected_task=None):
         prompt = prompt.strip()
         snapshot = self.workspace.active(owner, chat)
+        if expected_task and (not snapshot or (snapshot["id"], snapshot["revision"]) != expected_task):
+            return None
         if prompt in ATTACHMENT_CONTROLS:
             self.workspace.clear(owner, chat)
             return AttachmentAnswer("本次附件任务已清空；如需开始新任务，请重新上传附件。", [])

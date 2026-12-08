@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import re
 from dataclasses import replace
 from typing import Any
@@ -30,6 +31,8 @@ except ImportError:  # pragma: no cover - 本地无 FastAPI 时核心逻辑仍�
 
 
 RATE_LIMIT_ANSWER = "请求过于频繁，请稍后再试。"
+logger = logging.getLogger(__name__)
+_PPT_REVIEW = re.compile(r"审核|审查|评审|(?:识别|检查|指出|找出|看看).{0,18}(?:问题|不足|缺陷)")
 ATTACHMENT_HELP = (
     "附件资料助手：建议与我私聊，先上传附件，收到接收提示后，再发送需要生成的资料要求。"
     "可连续上传最多5份；单份50 MiB、本次总计100 MiB，提取文本合计不超过60000字符。\n"
@@ -104,7 +107,9 @@ def _attachment_answer(workspace, actor, chat, message_id, attachment, feishu):
         validate_filename(filename)  # DWG/unsupported formats never reach download.
         if not isinstance(key, str) or not key:
             raise ValueError("附件信息不完整，请重新上传。")
-        reserved = workspace.begin_upload(actor, chat)
+        reserved = workspace.begin_upload(
+            actor, chat, ppt_upload_id=message_id if filename.lower().endswith(".pptx") else None,
+        )
         if reserved["file_count"] >= 5:
             raise ValueError("本次任务最多接收5个附件，请先清空或结束任务。")
         data = feishu.download_message_resource(message_id, key, kind)
@@ -129,6 +134,30 @@ def _attachment_answer(workspace, actor, chat, message_id, attachment, feishu):
         return RagAnswer(str(exc), [])
     except FeishuAPIError:
         return RagAnswer("附件下载失败，未分析；请确认已发给本机器人并重新上传，或联系管理员检查应用权限。", [])
+
+
+def _reply_to_deferred_review(workspace, rag, feishu, actor, chat, pending):
+    if not pending:
+        return
+    task_id, revision = pending["task_id"], pending["ready_revision"]
+    message_id = pending["review_id"]
+    if revision == 0:
+        current = workspace.active(actor, chat)
+        if current and current["id"] == task_id:
+            feishu.reply_text(message_id, "PPT 未能完成处理，未执行自动审核。请核对上传提示后重新上传。")
+        return
+    answer = AttachmentAnalysis(workspace, rag).answer(
+        actor, chat, pending["prompt"], message_id, expected_task=(task_id, revision),
+    )
+    if (not answer or answer.task_id != task_id
+            or not _fulltext_is_current(answer, rag.store, workspace, actor, chat)):
+        return
+    file_key = feishu.upload_markdown(answer.filename, answer.markdown) if answer.markdown is not None else None
+    if not _fulltext_is_current(answer, rag.store, workspace, actor, chat):
+        return
+    if file_key:
+        feishu.reply_file(message_id, file_key)
+    feishu.reply_text(message_id, re.sub(r"<\s*at\b", "＜at", answer.text, flags=re.I))
 
 
 def _actor_id(event: dict[str, Any]) -> str | None:
@@ -239,6 +268,8 @@ def handle_event(
     actor_id = _actor_id(event)
     chat_id = message.get("chat_id")
     workspace = None
+    ppt_upload = False
+    ppt_review = None
     try:
         allowed = True
         trusted_control = (question in ATTACHMENT_CONTROLS and actor_id
@@ -274,11 +305,18 @@ def handle_event(
                 else:
                     workspace = AttachmentWorkspace(store)
                     if attachment is not None:
+                        ppt_upload = isinstance(attachment[0], str) and attachment[0].lower().endswith(".pptx")
                         answer = _attachment_answer(workspace, actor_id, chat_id, message_id, attachment, feishu)
                     elif len(question) > getattr(rag, "question_max_chars", 2000):
                         answer = RagAnswer("要求过长，请缩短问题后重试；附件无需重复粘贴。", [])
                     else:
-                        answer = AttachmentAnalysis(workspace, rag).answer(actor_id, chat_id, question, message_id)
+                        if _PPT_REVIEW.search(question):
+                            ppt_review = workspace.defer_ppt_review(actor_id, chat_id, message_id, question)
+                        if ppt_review:
+                            answer = RagAnswer("PPT 正在处理，完成后会自动审核并回复这条消息。" if ppt_review == "queued"
+                                               else "这份 PPT 已有审核请求排队，处理完成后会回复原请求。", [])
+                        else:
+                            answer = AttachmentAnalysis(workspace, rag).answer(actor_id, chat_id, question, message_id)
             if answer is None:
                 answer = rag.answer(question)
             answer_text = answer.text
@@ -327,6 +365,16 @@ def handle_event(
         complete_owned_claim()
         raise
     complete_owned_claim()
+    if ppt_upload or ppt_review == "queued":
+        try:
+            pending = workspace.advance_ppt_review(
+                actor_id, chat_id, upload_id=message_id if ppt_upload else None,
+                review_id=None if ppt_upload else message_id,
+                revision=getattr(answer, "task_revision", None),
+            )
+            _reply_to_deferred_review(workspace, rag, feishu, actor_id, chat_id, pending)
+        except Exception as exc:
+            logger.warning("deferred_ppt_review_failed error_type=%s", type(exc).__name__)
     return {"status": status}
 
 

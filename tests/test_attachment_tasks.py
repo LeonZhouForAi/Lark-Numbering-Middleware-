@@ -175,7 +175,9 @@ def test_storage_uses_hashes_and_never_persists_raw_bytes(workspace, store):
     assert private_row["owner_hash"] == hashlib.sha256(b"unique-owner-identifier").hexdigest()
     assert private_row["chat_hash"] == hashlib.sha256(b"unique-chat-identifier").hexdigest()
     tables = store.connection.execute("SELECT name FROM task_private.sqlite_master WHERE name LIKE 'attachment_%' AND type='table'").fetchall()
-    assert len(tables) == 3
+    assert {table[0] for table in tables} == {
+        "attachment_tasks", "attachment_materials", "attachment_requests", "attachment_ppt_reviews",
+    }
     for table in tables:
         columns = store.connection.execute(f"PRAGMA task_private.table_info({table[0]})").fetchall()
         assert all(column[2].upper() != "BLOB" for column in columns)
@@ -184,11 +186,14 @@ def test_storage_uses_hashes_and_never_persists_raw_bytes(workspace, store):
 def test_private_text_and_results_are_excluded_from_normal_index_backup(workspace, store, tmp_path):
     add(workspace, text="unique-private-material-do-not-back-up")
     service(workspace, store).answer("user-a", "chat-a", "生成", "generate-1")
+    workspace.begin_upload("user-b", "chat-b", ppt_upload_id="upload-ppt")
+    assert workspace.defer_ppt_review("user-b", "chat-b", "review-id", "unique-pending-review") == "queued"
     with sqlite3.connect(tmp_path / "ordinary-backup.db") as backup:
         store.connection.backup(backup)
         dump = "\n".join(backup.iterdump())
         assert "unique-private-material-do-not-back-up" not in dump
         assert "待核对的分析正文" not in dump
+        assert "unique-pending-review" not in dump
         assert backup.execute("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'attachment_%'").fetchone()[0] == 0
     assert Path(store.db_path).with_suffix(".attachments.sqlite3").exists()
     assert "task_private" in {row[1] for row in store.connection.execute("PRAGMA database_list")}
