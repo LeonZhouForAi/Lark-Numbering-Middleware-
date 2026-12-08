@@ -16,7 +16,7 @@ from .fulltext import (
     markdown_section, markdown_toc, parse_fulltext_request,
 )
 from .models import RetrievalScope, SearchResult
-from .quality_lookup import control_values, otp_sections, quality_lookup
+from .quality_lookup import control_values, instruction_sections, quality_lookup
 from .llm import DeepSeekError
 from .report_draft import REPORT_HELP, REPORT_NEEDS_FACTS, parse_report_request, references_attachment
 from .report_document import (
@@ -692,11 +692,18 @@ class RagService:
             value = f"{label}：\n{body}"
             return text_if_current(value) if not self._unsafe_report_text(value) else text_if_current(UNSAFE_ANSWER, "insufficient")
 
+        def render_instruction(sections):
+            return "\n\n".join(
+                f"**{label}**\n" + ("\n".join(f"- {v}" for v in values) if values else "本页未提取到可核实内容。")
+                for label, values in sections.items()
+            )
+
         if kind in {"model", "control"}:
             return self._answer_part_catalog(part, "控制计划" if kind == "control" else "", scope, open_single=kind == "control")
-        if kind == "sop":
-            found = titles("SOP", "")
-            return text_if_current(list_titles("可访问的现行 SOP / 作业指引", found)) if found else text_if_current("未找到可访问的现行 SOP。", "missing")
+        if kind in {"sop", "incoming_inspection"}:
+            term, heading = ("SOP", "现行 SOP / 作业指引") if kind == "sop" else ("来料检验", "现行来料检验资料")
+            found = titles(term, "")
+            return text_if_current(list_titles(f"可访问的{heading}", found)) if found else text_if_current(f"未找到可访问的{heading}。", "missing")
         if kind == "lb_sip":
             found = [t for t in titles("SIP", "") if re.search(r"(?<![A-Z0-9])LB(?![A-Z0-9])|联宝", t, re.I)]
             if "电测" in detail:
@@ -710,6 +717,26 @@ class RagService:
         if kind == "model_sip":
             found = titles("SIP")
             label = f"{part} SIP" + (f" · {detail}" if detail else "")
+            if detail.split("/")[-1] == "电测":
+                standards = [title for title in found if "电测" in title]
+                if len(standards) == 1:
+                    return self._answer_fulltext(FulltextRequest(standards[0]), scope)
+                if standards:
+                    return text_if_current(list_titles(f"{part} 电测 SIP", standards))
+                sops = titles("电测作业指导书")
+                boundary = "以下是作业方法，不能代替 SIP 的验收标准。"
+                if len(sops) > 1:
+                    return text_if_current(list_titles(f"{part} 电测作业指导书", sops) + "\n" + boundary)
+                if sops:
+                    title, md = unique_source("电测作业指导书")
+                    sections = instruction_sections(md, "电测") if md else {}
+                    if any(sections.values()):
+                        return controlled_text(" ".join(title.split()), boundary + "\n\n" + render_instruction(sections))
+                    return text_if_current(
+                        list_titles(f"{part} 电测作业指导书", sops)
+                        + "\n未能核实电测工作表的作业步骤。可按完整文档名查阅原文；作业指导书不能代替 SIP。"
+                    )
+                return text_if_current(f"{part} 电测：未找到可访问的现行电测 SIP 或电测作业指导书。", "missing")
             if found:
                 return text_if_current(list_titles(label, found) + "\n判定值以适用项目原文为准。")
             note = "同料号电测作业指导书是操作依据，不能代替 SIP 的验收标准。" if titles("电测") else ""
@@ -743,14 +770,13 @@ class RagService:
             title, md = unique_source("OTP烧录")
             if not title:
                 return self._answer_part_catalog(part, "OTP烧录", scope)
-            sections = otp_sections(md) if md else {}
-            if not sections:
+            sections = instruction_sections(md, "OTP") if md else {}
+            if not any(sections.values()):
                 return self._answer_fulltext(FulltextRequest(title), scope)
-            result = "\n\n".join(
-                f"**{label}**\n" + ("\n".join(f"- {v}" for v in values) if values else "本页未提取到可核实内容。")
-                for label, values in sections.items()
-            )
-            return controlled_text(f"OTP 烧录概览（适用文件：{' '.join(title.split())}）", result + "\n\n图示与现场操作按现行原件核对。")
+            if detail:
+                sections = {detail: sections[detail]}
+            result = render_instruction(sections)
+            return controlled_text(f"OTP 烧录{detail or '概览'}（适用文件：{' '.join(title.split())}）", result + "\n\n图示与现场操作按现行原件核对。")
         title, md = unique_source("LCD大板来料检验指引")
         if title and detail == "异常反馈" and md:
             rows = [re.sub(r"^9\.1\.?\s*", "", s.strip()) for s in md.splitlines()

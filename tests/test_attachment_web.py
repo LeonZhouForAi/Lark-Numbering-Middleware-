@@ -89,7 +89,10 @@ def _trial_quality_sources(app):
         ("lcd", "HBW-PZ-LCM-SOP-903 LCD大板来料检验指引", "## 检验\n9.异常反馈\n9.1检验员发现异常及时反馈组长确认。"),
         ("outer", "HBW-PZ-LCM-SIP-904 LB LCM段外观检验 SIP", "联宝通用外观标准。"),
         ("electrical", "HBW-PZ-LCM-SIP-905 LB 通用型号LCM电测 SIP", "联宝通用电测标准。"),
-        ("test", "HBW-GC-LCM-SOP-906 731024D LCM段电测作业指导书", "同料号电测操作。"),
+        ("test", "HBW-GC-LCM-SOP-906 731024D LCM段电测作业指导书",
+         "## 电测\n| 步骤1 | 步骤2 |\n| 检查治具接地 | 确认测试画面 |\n"
+         "| 7、注意事项\\n先关闭测试开关再取下产品 | 9.异常反馈\\n设备异常报工程人员 |\n"
+         "## 其他工序\n| 步骤1 |\n| 不相关的其他工序步骤 |"),
         ("other", "HJR731025D 检验规格", "其他料号的尺寸：123 mm。"),
     )
     app[0].apply_document_snapshot([
@@ -135,6 +138,55 @@ def test_quality_trial_sip_followups_carry_scope_without_cross_chat(app):
     assert app[1].calls == 0
 
 
+@pytest.mark.parametrize("question", [
+    "电测", "那有关731024D LCM段电测的资料呢？",
+])
+def test_quality_electrical_query_answers_from_same_model_sop(app, question):
+    _trial_quality_sources(app)
+    send(app, event("electric-sip", text="731024D SIP"))
+    send(app, event("electric-detail", text=question))
+    answer = app[2].replies[-1][1]
+    assert all(w in answer for w in ("731024D", "检查治具接地", "确认测试画面", "不能代替 SIP"))
+    assert "不相关的其他工序步骤" not in answer
+    assert "联宝通用电测标准" not in answer
+    send(app, event("electric-later-sip", text="透过率"))
+    assert "731024" in app[2].replies[-1][1] and "未核实" in app[2].replies[-1][1]
+    assert app[1].calls == 0
+
+
+def test_quality_electrical_sop_never_returns_another_models_steps(app):
+    _trial_quality_sources(app)
+    answer = app[3].answer("731025D 电测")
+    assert answer.status == "missing"
+    assert "731025" in answer.text and "电测作业指导书" in answer.text
+    assert "检查治具接地" not in answer.text
+
+
+@pytest.mark.parametrize(("previous", "question", "expected", "excluded"), [
+    (True, "作业步骤", "确认治具程序", "治具点检记录表"),
+    (True, "注意事项", "不可断电", "确认治具程序"),
+    (False, "OTP烧录的作业步骤", "确认治具程序", "治具点检记录表"),
+    (False, "OTP烧录的注意事项", "不可断电", "确认治具程序"),
+])
+def test_quality_otp_details_keep_selected_work_instruction(app, previous, question, expected, excluded):
+    _trial_quality_sources(app)
+    if previous:
+        send(app, event("otp-context", text="OTP烧录"))
+    send(app, event("otp-detail", text=question))
+    answer = app[2].replies[-1][1]
+    assert expected in answer
+    assert excluded not in answer
+    assert app[1].calls == 0
+
+
+def test_quality_incoming_inspection_gives_a_catalog_without_prior_context(app):
+    _trial_quality_sources(app)
+    send(app, event("incoming-catalog", text="来料检验"))
+    answer = app[2].replies[-1][1]
+    assert "现行来料检验资料" in answer and "LCD大板来料检验指引" in answer
+    assert app[1].calls == 0
+
+
 def test_quality_context_expires_and_document_scope_is_not_widened(app):
     _trial_quality_sources(app)
     send(app, event("expired-sip-context", text="731024D SIP"))
@@ -155,7 +207,11 @@ def test_quality_trial_otp_gives_four_sections_and_lcd_chain_stops_loop(app):
     ))
     for i, question in enumerate(("SOP", "LCD大板", "异常反馈", "来料检验", "LCD大板")):
         send(app, event(f"lcd-chain-{i}", text=question))
-    assert "及时反馈组长" in app[2].replies[-1][1]
+        answer = app[2].replies[-1][1]
+        if question == "异常反馈":
+            assert "及时反馈组长" in answer and "## 检验" not in answer
+        elif question != "SOP":
+            assert "## 检验" in answer
     assert app[1].calls == 0
 
 
