@@ -12,12 +12,12 @@ from datetime import datetime, timezone
 from .faq import FaqService
 from .exact_query import ExactQueryService
 from .fulltext import (
-    ATTACHMENT_MAX_BYTES, DIRECT_TEXT_MAX_BYTES, markdown_filename,
+    ATTACHMENT_MAX_BYTES, DIRECT_TEXT_MAX_BYTES, FulltextRequest, markdown_filename,
     markdown_section, markdown_toc, parse_fulltext_request,
 )
 from .models import RetrievalScope, SearchResult
 from .llm import DeepSeekError
-from .report_draft import REPORT_HELP, REPORT_NEEDS_FACTS, parse_report_request
+from .report_draft import REPORT_HELP, REPORT_NEEDS_FACTS, parse_report_request, references_attachment
 from .report_document import (
     ReportEvidence, ReportIncomplete, ReportRequest, collect_report_evidence, parse_document_request,
     plain as report_plain, render_eight_d, render_knowledge_report,
@@ -33,6 +33,24 @@ _PART_CATALOG_RE = re.compile(
     r"(?:有哪些|有什么|呢|吗|吧)?[\s？?！!。.]*",
     re.I,
 )
+_NAMED_PART_DOCUMENT_RE = re.compile(
+    r"(?:(?:请你|请|帮我|麻烦|查一下|找一下|查找|给我|发我|输出|查|找)\s*){0,6}"
+    r"(?:hjr)?[0-9]{6}d?(?![a-z0-9])\s*(?:型号|机型)?\s*(?:的)?\s*"
+    r"(?P<topic>控制计划|pfmea|dfmea|检验规范|检验标准|作业指导书|sip|sop)"
+    r"(?:呢|吗)?[\s？?！!。.]*",
+    re.I,
+)
+
+
+def is_knowledge_document_lookup(question: str) -> bool:
+    """Recognize explicit library lookups before an unrelated attachment task."""
+    if references_attachment(question):
+        return False
+    normalized = unicodedata.normalize("NFKC", question.strip())
+    if _PART_CATALOG_RE.fullmatch(normalized) or _NAMED_PART_DOCUMENT_RE.fullmatch(normalized):
+        return True
+    request = parse_fulltext_request(question)
+    return bool(request and request.target and not re.match(r"(?:这|那个|该|当前|上面|刚才|附件)", request.target))
 
 
 INSUFFICIENT_ANSWER = "现有资料不足，无法回答该问题。"
@@ -376,7 +394,12 @@ class RagService:
         fulltext_request = parse_fulltext_request(question)
         if fulltext_request is not None:
             return self._answer_fulltext(fulltext_request, scope)
-        catalog = _PART_CATALOG_RE.fullmatch(unicodedata.normalize("NFKC", question))
+        normalized = unicodedata.normalize("NFKC", question)
+        named = _NAMED_PART_DOCUMENT_RE.fullmatch(normalized)
+        if named is not None:
+            part = next(iter(quality_part_numbers(question)))
+            return self._answer_part_catalog(part, named["topic"], scope, open_single=True)
+        catalog = _PART_CATALOG_RE.fullmatch(normalized)
         if catalog is not None:
             parts = quality_part_numbers(question)
             if len(parts) == 1:
@@ -631,7 +654,7 @@ class RagService:
                          report_task_id=task["id"] if request.attachment and task else "",
                          report_task_revision=task["revision"] if request.attachment and task else None)
 
-    def _answer_part_catalog(self, part: str, topic: str, scope: RetrievalScope | None) -> RagAnswer:
+    def _answer_part_catalog(self, part: str, topic: str, scope: RetrievalScope | None, *, open_single=False) -> RagAnswer:
         for _ in range(2):
             revision = self.store.knowledge_revision()
             titles = [
@@ -642,6 +665,8 @@ class RagService:
                 continue
             if not titles:
                 return RagAnswer(f"未找到 {part} 匹配的现行资料。请核对料号或工序关键词。", [], "missing")
+            if open_single and len(titles) == 1:
+                return self._answer_fulltext(FulltextRequest(titles[0]), scope)
             lines = "\n".join(f"{i}. {' '.join(title.split())[:160]}" for i, title in enumerate(titles[:15], 1))
             count = f"共 {len(titles)} 份" + ("，列出前 15 份" if len(titles) > 15 else "")
             return RagAnswer(
@@ -655,11 +680,20 @@ class RagService:
             try:
                 revision = self.store.knowledge_revision()
                 rows = self.store.fulltext_candidates(request.target, scope)
+                same_name = len(rows) > 1 and all(row["title"] == rows[0]["title"] for row in rows[1:])
+                if same_name and rows[0]["markdown"] and all(
+                    (row["markdown"], row["document_version"], row["conversion_warnings"])
+                    == (rows[0]["markdown"], rows[0]["document_version"], rows[0]["conversion_warnings"])
+                    for row in rows[1:]
+                ):
+                    rows = rows[:1]
                 if not rows:
                     answer = RagAnswer("未找到可访问的现行文档全文，请核对完整文档名或联系文控管理员。", [], "missing")
                 elif len(rows) > 1:
                     titles = "\n".join(f"- {row['title'][:180]}" for row in rows[:10])
-                    answer = RagAnswer("匹配到多份现行文档，请选择一个完整文档名：\n" + titles, [], "ambiguous")
+                    notice = ("同名资料内容不同，或有版本的全文尚未核实，暂不代选。"
+                              if same_name else "匹配到多份现行文档，请选择一个完整文档名：\n" + titles)
+                    answer = RagAnswer(notice, [], "ambiguous")
                 else:
                     row = rows[0]
                     markdown = row["markdown"]

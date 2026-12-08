@@ -82,6 +82,53 @@ def send(app, payload):
     return handle_event(payload, app[3], app[2], "verify")
 
 
+def _seed_named_control_plan_and_unrelated_attachment(app, second_text=None):
+    store = app[0]
+    title = "HBW-PZ-LCM-WI-901 A1 HJR731024D 控制计划.md"
+    text = "# 控制计划\n\n同料号现行控制计划核验标记。"
+    store.apply_document_snapshot([
+        PreparedDocument(key, title, key, key, (Chunk(key, key, title, body),), markdown=body)
+        for key, body in (("plan-one", text), ("plan-two", text if second_text is None else second_text))
+    ])
+    workspace = AttachmentWorkspace(store)
+    task = workspace.add_file("user-a", "chat-a", "previous-file", "合成其他型号报告.txt",
+                              "a"*64, "无关附件的私有记录。", (), 40)
+    return workspace, task
+
+
+@pytest.mark.parametrize("question", [
+    "HJR731024D 控制计划",
+    "帮我找一下 731024 的控制计划",
+    "请把《HBW-PZ-LCM-WI-901 A1 HJR731024D 控制计划》的完整内容发给我",
+])
+def test_named_document_bypasses_active_attachment_and_opens_identical_copy(app, question):
+    workspace, before = _seed_named_control_plan_and_unrelated_attachment(app)
+    send(app, event("plain-document-lookup", text=question))
+    assert "同料号现行控制计划核验标记" in app[2].replies[-1][1]
+    assert "无关附件" not in app[2].replies[-1][1]
+    assert workspace.active("user-a", "chat-a") == before
+    assert app[1].calls == 0
+
+
+def test_conflicting_same_named_control_plans_are_not_arbitrarily_opened(app):
+    workspace, before = _seed_named_control_plan_and_unrelated_attachment(app, "不同的控制标准。")
+    send(app, event("conflicting-plans", text="HJR731024D 控制计划"))
+    assert "同名资料内容不同" in app[2].replies[-1][1]
+    assert "不同的控制标准" not in app[2].replies[-1][1]
+    assert workspace.active("user-a", "chat-a") == before
+    assert app[1].calls == 0
+
+
+def test_broad_model_catalog_and_then_explicit_attachment_review_keep_separate(app):
+    workspace, before = _seed_named_control_plan_and_unrelated_attachment(app)
+    send(app, event("which-model-docs", text="请你输出有关731024型号的资料"))
+    assert "共 1 份" in app[2].replies[-1][1] and "控制计划" in app[2].replies[-1][1]
+    assert workspace.active("user-a", "chat-a") == before
+    assert app[1].calls == 0
+    send(app, event("review-current-upload", text="帮我审核刚上传的报告"))
+    assert app[1].calls == 1
+
+
 @pytest.mark.parametrize("outcome", ["success", "parse_error", "cleared"])
 def test_ppt_review_waits_then_replies_to_original_question(app, outcome):
     store, llm, feishu, _ = app

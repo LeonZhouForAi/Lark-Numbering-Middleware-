@@ -16,7 +16,7 @@ from .config import ConfigError, Settings
 from .faq import FaqService
 from .feishu_client import FeishuAPIError, FeishuClient, FeishuReplyNotSentError
 from .llm import DeepSeekClient
-from .rag import RagAnswer, RagService, UPDATING_ANSWER
+from .rag import RagAnswer, RagService, UPDATING_ANSWER, is_knowledge_document_lookup
 from .report_draft import parse_report_request
 from .report_document import parse_document_request
 from .retry import RetryPolicy
@@ -298,6 +298,8 @@ def handle_event(
                 answer = rag.answer(question)
             elif (question and len(question) <= getattr(rag, "question_max_chars", 2000)
                     and parse_report_request(question) is not None):
+                answer = rag.answer(question)
+            elif question and len(question) <= getattr(rag, "question_max_chars", 2000) and is_knowledge_document_lookup(question):
                 answer = rag.answer(question)
             elif attachment is not None or (actor_id and isinstance(chat_id, str) and chat_id.strip() and isinstance(store, IndexStore)):
                 if not actor_id or not isinstance(chat_id, str) or not chat_id.strip() or not isinstance(store, IndexStore):

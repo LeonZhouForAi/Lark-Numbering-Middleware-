@@ -981,7 +981,7 @@ class IndexStore:
         if allowed is not None and not allowed:
             return []
         sql = (
-            "SELECT d.source_id,d.title,d.document_code,d.checksum,m.markdown,"
+            "SELECT d.source_id,d.title,d.document_code,d.document_version,d.checksum,m.markdown,"
             "m.conversion_warnings,m.converter_version FROM documents d "
             "LEFT JOIN document_markdown m ON m.source_id=d.source_id AND m.checksum=d.checksum "
             "WHERE d.lifecycle_state='current'"
