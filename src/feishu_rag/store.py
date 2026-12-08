@@ -947,6 +947,32 @@ class IndexStore:
         )
         return True
 
+    def part_catalog(self, part: str, topic: str, scope: RetrievalScope | None) -> list[str]:
+        """List only current documents with an exact model in the visible title."""
+        allowed = None if scope is None else scope.allowed_space_ids
+        if allowed is not None and not allowed:
+            return []
+        sql = (
+            "SELECT title FROM documents WHERE lifecycle_state='current' AND title LIKE ? "
+            "AND NOT EXISTS (SELECT 1 FROM document_versions v "
+            "WHERE v.source_id=documents.source_id AND v.lifecycle_state!='current')"
+        )
+        params = (f"%{part}%",)
+        if allowed is not None:
+            spaces = tuple(sorted(allowed))
+            sql += " AND space_id IN (" + ",".join("?" for _ in spaces) + ")"
+            params += spaces
+        topic_key = re.sub(r"\s+", "", _normalize(topic))
+        titles: dict[str, str] = {}
+        for (title,) in self.connection.execute(sql + " ORDER BY title,source_id", params):
+            if part not in quality_part_numbers(title):
+                continue
+            key = re.sub(r"\s+", "", _normalize(title))
+            if topic_key not in key:
+                continue
+            titles.setdefault(key.removesuffix(".md"), title)
+        return list(titles.values())
+
     def fulltext_candidates(
         self, query: str, scope: RetrievalScope | None = None,
     ) -> list[sqlite3.Row]:

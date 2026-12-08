@@ -22,7 +22,17 @@ from .report_document import (
     ReportEvidence, ReportIncomplete, ReportRequest, collect_report_evidence, parse_document_request,
     plain as report_plain, render_eight_d, render_knowledge_report,
 )
-from .store import IndexStore
+from .store import IndexStore, quality_part_numbers
+
+
+_PART_CATALOG_RE = re.compile(
+    r"(?:(?:那|请你|请|帮我|麻烦|输出|列出|查一下|查找|看看|给我|有关|关于|查)\s*){0,6}"
+    r"(?P<part>(?:hjr)?[0-9]{6}d?)(?![a-z0-9])\s*(?:型号|机型)?\s*"
+    r"(?:有关|关于)?\s*(?P<topic>[a-z0-9\u4e00-\u9fff /&-]{0,30}?)\s*"
+    r"(?:的)?(?:相关|对应)?(?:有哪些|有什么)?(?:相关)?\s*(?:资料|文档|文件)"
+    r"(?:有哪些|有什么|呢|吗|吧)?[\s？?！!。.]*",
+    re.I,
+)
 
 
 INSUFFICIENT_ANSWER = "现有资料不足，无法回答该问题。"
@@ -366,6 +376,13 @@ class RagService:
         fulltext_request = parse_fulltext_request(question)
         if fulltext_request is not None:
             return self._answer_fulltext(fulltext_request, scope)
+        catalog = _PART_CATALOG_RE.fullmatch(unicodedata.normalize("NFKC", question))
+        if catalog is not None:
+            parts = quality_part_numbers(question)
+            if len(parts) == 1:
+                return self._answer_part_catalog(
+                    next(iter(parts)), catalog["topic"].strip().removeprefix("的").strip(), scope,
+                )
         if self.exact_query_service is not None:
             exact_answer = self.exact_query_service.answer(question)
             if exact_answer is not None:
@@ -613,6 +630,25 @@ class RagService:
         return RagAnswer(notice, [], filename=(name or "报告") + "（草稿）.docx", knowledge_revision=revision, docx=document,
                          report_task_id=task["id"] if request.attachment and task else "",
                          report_task_revision=task["revision"] if request.attachment and task else None)
+
+    def _answer_part_catalog(self, part: str, topic: str, scope: RetrievalScope | None) -> RagAnswer:
+        for _ in range(2):
+            revision = self.store.knowledge_revision()
+            titles = [
+                title for title in self.store.part_catalog(part, topic, scope)
+                if not self._unsafe_report_text(title)
+            ]
+            if revision != self.store.knowledge_revision():
+                continue
+            if not titles:
+                return RagAnswer(f"未找到 {part} 匹配的现行资料。请核对料号或工序关键词。", [], "missing")
+            lines = "\n".join(f"{i}. {' '.join(title.split())[:160]}" for i, title in enumerate(titles[:15], 1))
+            count = f"共 {len(titles)} 份" + ("，列出前 15 份" if len(titles) > 15 else "")
+            return RagAnswer(
+                f"{part} 现行资料（{count}）：\n{lines}\n\n需要原文时，请发送「把《完整文档名》的全文发给我」。",
+                [], knowledge_revision=revision,
+            )
+        return RagAnswer(UPDATING_ANSWER, [], "insufficient")
 
     def _answer_fulltext(self, request, scope: RetrievalScope | None) -> RagAnswer:
         for attempt in range(2):
