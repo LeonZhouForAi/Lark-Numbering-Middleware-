@@ -82,6 +82,83 @@ def send(app, payload):
     return handle_event(payload, app[3], app[2], "verify")
 
 
+def _trial_quality_sources(app):
+    data = (
+        ("plan", "HBW-PZ-LCM-WI-901 A1 HJR731024D 控制计划", "| 6 | 偏光片贴附 | - | - | - | 1 | 贴附精度 | - | 精度尺寸 | - | 参照731024D图纸 | 首件6pcs |\n| 7 | COG邦定 | - | - | - | 1 | 绑定精度 | - | 精度尺寸 | - | X≤4um，Y≤4um | 首检 |"),
+        ("otp", "HBW-GC-LCM-SOP-902 731024D LCM段OTP烧录作业指导书A0", "## OTP\n| 步骤1 | 步骤2 |\n| 佩戴静电手环 | 确认治具程序 |\n| 7、注意事项\\n7.2.不可断电 | 8、点检项目/记录/文件\\n《治具点检记录表》 | 9.异常反馈\\n烧录异常反馈组长 |"),
+        ("lcd", "HBW-PZ-LCM-SOP-903 LCD大板来料检验指引", "## 检验\n9.异常反馈\n9.1检验员发现异常及时反馈组长确认。"),
+        ("outer", "HBW-PZ-LCM-SIP-904 LB LCM段外观检验 SIP", "联宝通用外观标准。"),
+        ("electrical", "HBW-PZ-LCM-SIP-905 LB 通用型号LCM电测 SIP", "联宝通用电测标准。"),
+        ("test", "HBW-GC-LCM-SOP-906 731024D LCM段电测作业指导书", "同料号电测操作。"),
+        ("other", "HJR731025D 检验规格", "其他料号的尺寸：123 mm。"),
+    )
+    app[0].apply_document_snapshot([
+        PreparedDocument(k, title, k, k, (Chunk(k, k, title, md),), markdown=md)
+        for k, title, md in data
+    ])
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("731024", "现行资料"),
+    ("731024D", "现行资料"),
+    ("731024D 的QCP", "绑定精度"),
+    ("731024D CP", "绑定精度"),
+    ("LB的SIP罗列给我", "通用型号LCM电测"),
+    ("联宝型号的SIP罗列给我", "LCM段外观检验"),
+    ("731024D的SIP罗列给我", "未核实"),
+    ("LCM-HJR731024D全套图纸", "受控图纸"),
+    ("BOM多阶材料用量清单731024D", "BOM"),
+    ("731024D LCDA尺寸", "规格"),
+    ("731024D 贴附精度", "未核实数值"),
+    ("731024D 绑定精度", "X≤4um"),
+])
+def test_quality_ppt_short_queries_use_title_and_do_not_guess(app, question, expected):
+    _trial_quality_sources(app)
+    send(app, event("quality-ppt-query", text=question))
+    answer = app[2].replies[-1][1]
+    assert expected in answer
+    assert "123 mm" not in answer
+    if "贴附精度" in question:
+        assert "首件6pcs" not in answer
+    assert app[1].calls == 0
+
+
+def test_quality_trial_sip_followups_carry_scope_without_cross_chat(app):
+    _trial_quality_sources(app)
+    for i, question in enumerate(("731024D SIP", "电测", "缺陷判定", "不能都给？", "点缺陷", "IR孔", "透过率")):
+        send(app, event(f"sip-chain-{i}", text=question))
+        assert "731024" in app[2].replies[-1][1]
+    assert "透过率" in app[2].replies[-1][1] and "未核实" in app[2].replies[-1][1]
+    assert app[0].quality_context("user-a", "chat-b") == ()
+    assert app[0].quality_context("user-b", "chat-a") == ()
+    assert "731024" not in app[3].answer("透过率").text
+    assert app[1].calls == 0
+
+
+def test_quality_context_expires_and_document_scope_is_not_widened(app):
+    _trial_quality_sources(app)
+    send(app, event("expired-sip-context", text="731024D SIP"))
+    assert app[0].quality_context("user-a", "chat-a")
+    with app[0].connection:
+        app[0].connection.execute("UPDATE quality_query_context SET expires_at=0")
+    assert app[0].quality_context("user-a", "chat-a") == ()
+    restricted = RetrievalScope(allowed_space_ids=frozenset({"not-allowed"}))
+    assert app[3].answer("731024D QCP", restricted).status == "missing"
+    assert app[3].answer("联宝型号的SIP罗列给我", restricted).status == "missing"
+
+
+def test_quality_trial_otp_gives_four_sections_and_lcd_chain_stops_loop(app):
+    _trial_quality_sources(app)
+    send(app, event("otp-all", text="OTP烧录"))
+    assert all(w in app[2].replies[-1][1] for w in (
+        "作业步骤", "注意事项", "点检记录", "异常反馈", "不可断电", "治具点检记录表",
+    ))
+    for i, question in enumerate(("SOP", "LCD大板", "异常反馈", "来料检验", "LCD大板")):
+        send(app, event(f"lcd-chain-{i}", text=question))
+    assert "及时反馈组长" in app[2].replies[-1][1]
+    assert app[1].calls == 0
+
+
 def _seed_named_control_plan_and_unrelated_attachment(app, second_text=None):
     store = app[0]
     title = "HBW-PZ-LCM-WI-901 A1 HJR731024D 控制计划.md"

@@ -16,6 +16,7 @@ from .config import ConfigError, Settings
 from .faq import FaqService
 from .feishu_client import FeishuAPIError, FeishuClient, FeishuReplyNotSentError
 from .llm import DeepSeekClient
+from .quality_lookup import quality_lookup
 from .rag import RagAnswer, RagService, UPDATING_ANSWER, is_knowledge_document_lookup
 from .report_draft import parse_report_request
 from .report_document import parse_document_request
@@ -285,8 +286,15 @@ def handle_event(
                 answer_text = RATE_LIMIT_ANSWER
                 status = "rate_limited"
         if allowed:
+            valid_question = bool(question and len(question) <= getattr(rag, "question_max_chars", 2000))
             document = (parse_document_request(question)
-                        if question and len(question) <= getattr(rag, "question_max_chars", 2000) else None)
+                        if valid_question else None)
+            quality = None
+            if valid_question and actor_id and isinstance(chat_id, str) and chat_id.strip() and isinstance(store, IndexStore):
+                previous = store.quality_context(actor_id, chat_id)
+                quality = quality_lookup(question, previous)
+                if quality or previous:
+                    store.remember_quality_context(actor_id, chat_id, quality)
             if question == "附件怎么用":
                 answer = RagAnswer(ATTACHMENT_HELP, [])
             elif document is not None and document.attachment:
@@ -299,6 +307,8 @@ def handle_event(
             elif (question and len(question) <= getattr(rag, "question_max_chars", 2000)
                     and parse_report_request(question) is not None):
                 answer = rag.answer(question)
+            elif quality is not None:
+                answer = rag.answer_quality_lookup(quality)
             elif question and len(question) <= getattr(rag, "question_max_chars", 2000) and is_knowledge_document_lookup(question):
                 answer = rag.answer(question)
             elif attachment is not None or (actor_id and isinstance(chat_id, str) and chat_id.strip() and isinstance(store, IndexStore)):

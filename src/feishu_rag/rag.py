@@ -16,6 +16,7 @@ from .fulltext import (
     markdown_section, markdown_toc, parse_fulltext_request,
 )
 from .models import RetrievalScope, SearchResult
+from .quality_lookup import control_values, otp_sections, quality_lookup
 from .llm import DeepSeekError
 from .report_draft import REPORT_HELP, REPORT_NEEDS_FACTS, parse_report_request, references_attachment
 from .report_document import (
@@ -394,6 +395,9 @@ class RagService:
         fulltext_request = parse_fulltext_request(question)
         if fulltext_request is not None:
             return self._answer_fulltext(fulltext_request, scope)
+        quality = quality_lookup(question) if isinstance(self.store, IndexStore) else None
+        if quality:
+            return self.answer_quality_lookup(quality, scope)
         normalized = unicodedata.normalize("NFKC", question)
         named = _NAMED_PART_DOCUMENT_RE.fullmatch(normalized)
         if named is not None:
@@ -653,6 +657,109 @@ class RagService:
         return RagAnswer(notice, [], filename=(name or "报告") + "（草稿）.docx", knowledge_revision=revision, docx=document,
                          report_task_id=task["id"] if request.attachment and task else "",
                          report_task_revision=task["revision"] if request.attachment and task else None)
+
+    def answer_quality_lookup(self, state, scope: RetrievalScope | None = None) -> RagAnswer:
+        part, kind, detail = state
+        revision = self.store.knowledge_revision()
+
+        def titles(term, model=part):
+            return [t for t in self.store.part_catalog(model, term, scope) if not self._unsafe_report_text(t)]
+
+        def list_titles(label, items):
+            lines = "\n".join(f"{i}. {' '.join(t.split())[:160]}" for i, t in enumerate(items[:15], 1))
+            extra = "，列出前 15 份" if len(items) > 15 else ""
+            return f"{label}（共 {len(items)} 份{extra}）：\n{lines}"
+
+        def text_if_current(text, status="answerable"):
+            if self.store.knowledge_revision() != revision:
+                return RagAnswer(UPDATING_ANSWER, [], "insufficient")
+            return RagAnswer(text, [], status, knowledge_revision=revision)
+
+        def unique_source(term):
+            found = titles(term)
+            if len(found) != 1:
+                return None, None
+            rows = self.store.fulltext_candidates(found[0], scope)
+            if not rows or not rows[0]["markdown"] or any(
+                (r["title"], r["document_version"], r["markdown"]) !=
+                (rows[0]["title"], rows[0]["document_version"], rows[0]["markdown"])
+                for r in rows[1:]
+            ):
+                return found[0], None
+            return found[0], rows[0]["markdown"]
+
+        def controlled_text(label, body):
+            value = f"{label}：\n{body}"
+            return text_if_current(value) if not self._unsafe_report_text(value) else text_if_current(UNSAFE_ANSWER, "insufficient")
+
+        if kind in {"model", "control"}:
+            return self._answer_part_catalog(part, "控制计划" if kind == "control" else "", scope, open_single=kind == "control")
+        if kind == "sop":
+            found = titles("SOP", "")
+            return text_if_current(list_titles("可访问的现行 SOP / 作业指引", found)) if found else text_if_current("未找到可访问的现行 SOP。", "missing")
+        if kind == "lb_sip":
+            found = [t for t in titles("SIP", "") if re.search(r"(?<![A-Z0-9])LB(?![A-Z0-9])|联宝", t, re.I)]
+            if "电测" in detail:
+                found = [t for t in found if "电测" in t]
+            if len(found) == 1 and detail == "电测":
+                return self._answer_fulltext(FulltextRequest(found[0]), scope)
+            if found:
+                note = f"\n\n当前追问：{detail}。请在对应原文中核对项目及适用范围。" if detail else ""
+                return text_if_current(list_titles("LB（联宝）可访问的通用 SIP", found) + note)
+            return text_if_current("未找到匹配的 LB（联宝）现行 SIP。", "missing")
+        if kind == "model_sip":
+            found = titles("SIP")
+            label = f"{part} SIP" + (f" · {detail}" if detail else "")
+            if found:
+                return text_if_current(list_titles(label, found) + "\n判定值以适用项目原文为准。")
+            note = "同料号电测作业指导书是操作依据，不能代替 SIP 的验收标准。" if titles("电测") else ""
+            return text_if_current(f"{label}：未核实该型号适用的受控 SIP，不能给出判定值。{note}不会把联宝通用标准或其他料号案例当作本型号标准。", "missing")
+        if kind in {"drawing", "bom", "spec"}:
+            label, terms = {
+                "drawing": ("受控图纸", ("图纸",)),
+                "bom": ("BOM", ("BOM",)),
+                "spec": ("受控规格书或尺寸图", ("规格", "SPEC", "图纸")),
+            }[kind]
+            found = list(dict.fromkeys(title for term in terms for title in titles(term)))
+            if len(found) == 1:
+                return self._answer_fulltext(FulltextRequest(found[0]), scope)
+            if found:
+                return text_if_current(list_titles(f"{part} {label}", found))
+            return text_if_current(f"{part} {detail or label}：知识库未找到可访问的现行{label}。需要该型号经批准的原件，不能用案例、工序指导书或抽检频次代替。", "missing")
+        if kind == "precision":
+            title, md = unique_source("控制计划")
+            rows = control_values(md, detail) if md else []
+            if rows:
+                if all("图纸" in value for _, value in rows):
+                    return text_if_current(f"{part} {detail}：现行控制计划要求参照图纸；当前未核实数值。首件数量和巡检频次不是精度或公差。", "missing")
+                lines = [
+                    f"- {process or '原表项目'}：{value}" if "小于≥" not in value and "大于≤" not in value
+                    else f"- {process or '原表项目'}：原表比较符号冲突，数值待文控核对。"
+                    for process, value in rows[:8]
+                ]
+                return controlled_text(f"{part} {detail}（按工序区分，以控制计划版本为准）", "\n".join(lines))
+            return text_if_current(f"{part} {detail}：未核实对应工序的受控数值。", "missing")
+        if kind == "otp":
+            title, md = unique_source("OTP烧录")
+            if not title:
+                return self._answer_part_catalog(part, "OTP烧录", scope)
+            sections = otp_sections(md) if md else {}
+            if not sections:
+                return self._answer_fulltext(FulltextRequest(title), scope)
+            result = "\n\n".join(
+                f"**{label}**\n" + ("\n".join(f"- {v}" for v in values) if values else "本页未提取到可核实内容。")
+                for label, values in sections.items()
+            )
+            return controlled_text(f"OTP 烧录概览（适用文件：{' '.join(title.split())}）", result + "\n\n图示与现场操作按现行原件核对。")
+        title, md = unique_source("LCD大板来料检验指引")
+        if title and detail == "异常反馈" and md:
+            rows = [re.sub(r"^9\.1\.?\s*", "", s.strip()) for s in md.splitlines()
+                    if re.match(r"^9\.1(?!\d)", s.strip()) and "异常" in s and "反馈" in s]
+            if rows:
+                return controlled_text("LCD 大板来料检验：异常反馈", "\n".join(dict.fromkeys(rows)))
+        if title:
+            return self._answer_fulltext(FulltextRequest(title), scope)
+        return text_if_current("未找到可访问的现行《LCD大板来料检验指引》。", "missing")
 
     def _answer_part_catalog(self, part: str, topic: str, scope: RetrievalScope | None, *, open_single=False) -> RagAnswer:
         for _ in range(2):

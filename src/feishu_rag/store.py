@@ -323,6 +323,11 @@ class IndexStore:
                 )
                 """,
                 """
+                CREATE TABLE IF NOT EXISTS quality_query_context (
+                    context_key TEXT PRIMARY KEY, state_json TEXT NOT NULL, expires_at REAL NOT NULL
+                )
+                """,
+                """
                 CREATE TABLE IF NOT EXISTS local_index_roots (
                     root_key TEXT PRIMARY KEY,
                     root_path TEXT NOT NULL,
@@ -965,13 +970,35 @@ class IndexStore:
         topic_key = re.sub(r"\s+", "", _normalize(topic))
         titles: dict[str, str] = {}
         for (title,) in self.connection.execute(sql + " ORDER BY title,source_id", params):
-            if part not in quality_part_numbers(title):
+            if part and part not in quality_part_numbers(title):
                 continue
             key = re.sub(r"\s+", "", _normalize(title))
             if topic_key not in key:
                 continue
             titles.setdefault(key.removesuffix(".md"), title)
         return list(titles.values())
+
+    def quality_context(self, owner: str, chat: str) -> tuple[str, ...]:
+        key = sha256(json.dumps([owner, chat]).encode()).hexdigest()
+        row = self.connection.execute(
+            "SELECT state_json FROM quality_query_context WHERE context_key=? AND expires_at>?",
+            (key, time.time()),
+        ).fetchone()
+        return tuple(json.loads(row[0])) if row else ()
+
+    def remember_quality_context(self, owner: str, chat: str, state: tuple[str, ...] | None) -> None:
+        key = sha256(json.dumps([owner, chat]).encode()).hexdigest()
+        now = time.time()
+        with self.connection:
+            self.connection.execute("DELETE FROM quality_query_context WHERE expires_at<=?", (now,))
+            if state:
+                self.connection.execute(
+                    "INSERT INTO quality_query_context VALUES(?,?,?) "
+                    "ON CONFLICT(context_key) DO UPDATE SET state_json=excluded.state_json,expires_at=excluded.expires_at",
+                    (key, json.dumps(state, ensure_ascii=False), now + 900),
+                )
+            else:
+                self.connection.execute("DELETE FROM quality_query_context WHERE context_key=?", (key,))
 
     def fulltext_candidates(
         self, query: str, scope: RetrievalScope | None = None,
