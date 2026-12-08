@@ -89,7 +89,7 @@ def _trial_quality_sources(app):
         ("lcd", "HBW-PZ-LCM-SOP-903 LCD大板来料检验指引", "## 检验\n9.异常反馈\n9.1检验员发现异常及时反馈组长确认。"),
         ("outer", "HBW-PZ-LCM-SIP-904 LB LCM段外观检验 SIP", "联宝通用外观标准。"),
         ("electrical", "HBW-PZ-LCM-SIP-905 LB 通用型号LCM电测 SIP", "联宝通用电测标准。"),
-        ("test", "HBW-GC-LCM-SOP-906 731024D LCM段电测作业指导书",
+        ("test", "HBW-GC-LCM-SOP-906 731024D LCM段电测作业指导书.md",
          "## 电测\n| 步骤1 | 步骤2 |\n| 检查治具接地 | 确认测试画面 |\n"
          "| 7、注意事项\\n先关闭测试开关再取下产品 | 9.异常反馈\\n设备异常报工程人员 |\n"
          "## 其他工序\n| 步骤1 |\n| 不相关的其他工序步骤 |"),

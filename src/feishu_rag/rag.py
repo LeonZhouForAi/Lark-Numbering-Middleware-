@@ -731,7 +731,8 @@ class RagService:
                     title, md = unique_source("电测作业指导书")
                     sections = instruction_sections(md, "电测") if md else {}
                     if any(sections.values()):
-                        return controlled_text(" ".join(title.split()), boundary + "\n\n" + render_instruction(sections))
+                        heading = re.sub(r"\.md$", "", " ".join(title.split()), flags=re.I)
+                        return controlled_text(heading, boundary + "\n\n" + render_instruction(sections))
                     return text_if_current(
                         list_titles(f"{part} 电测作业指导书", sops)
                         + "\n未能核实电测工作表的作业步骤。可按完整文档名查阅原文；作业指导书不能代替 SIP。"
