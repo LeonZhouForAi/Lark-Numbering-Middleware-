@@ -736,3 +736,82 @@ def test_generated_attachment_text_cannot_trigger_feishu_mentions(app):
         send(app, event("prompt-1"))
     assert "<at" not in app[2].replies[-1][1].lower()
     assert "所有人" in app[2].replies[-1][1]
+
+
+@pytest.mark.parametrize("kind", ["8D", "RCA", "FA"])
+def test_quality_draft_with_partial_case_delivers_editable_word(app, kind):
+    send(app, event("partial", text=f"生成一份 {kind} 报告初稿：终检发现2件黑屏；疑似接触不良；复测1件恢复"))
+    doc = report_doc(app[2])
+    body = report_text(doc)
+    assert "【可能原因／待确认】：疑似接触不良" in body
+    assert "材料记录：复测1件恢复" in body
+    assert "【待补充】原有检验要求" in body
+    assert "疑似接触不良" in body and app[1].calls == 0
+    if kind == "FA":
+        assert "失效样品与分析方法" in body
+
+
+@pytest.mark.parametrize("kind", ["8D", "RCA", "FA"])
+def test_quality_review_checks_all_fields_and_grounds_excerpts(app, kind):
+    from feishu_rag.report_document import QUALITY_SECTIONS
+    result = {key: {"quote": "", "finding": "未提供对应记录", "action": "补充原始记录"}
+              for key in QUALITY_SECTIONS}
+    result["效果验证"] = {"quote": "复测1件恢复", "finding": "只记录了单件复测", "action": "补本批次的验证记录"}
+    with patch.object(app[1], "complete_json", return_value=result) as model:
+        send(app, event("review", text=f"审核{kind}报告：复测1件恢复"))
+    text = report_text(report_doc(app[2]))
+    assert all(key in text for key in QUALITY_SECTIONS)
+    assert "原文：复测1件恢复" in text and "补本批次的验证记录" in text
+    assert model.call_args.kwargs["purpose"] == "document_report"
+    result["效果验证"]["quote"] = "凭空添加的记录"
+    with patch.object(app[1], "complete_json", return_value=result):
+        send(app, event("bad-review", text=f"审核{kind}报告：复测1件恢复"))
+    assert len(app[2].files) == 1 and "未匹配原文" in app[2].replies[-1][1]
+
+
+def test_quality_review_uses_only_current_private_case(app):
+    send(app, event("upload-review", "file"))
+    send(app, event("other-chat-review", text="审核附件中的FA报告", chat="other"))
+    assert app[1].calls == 0 and not app[2].files
+    send(app, event("attachment-generation", text="根据本次附件生成RCA报告"))
+    assert "附件记录了待复测异常" in report_text(report_doc(app[2]))
+
+
+def test_quality_question_cites_grounded_source_version(app):
+    app[0].apply_document_snapshot([PreparedDocument(
+        "demo", "演示 PFMEA", "demo", "demo",
+        (Chunk("demo", "demo", "演示 PFMEA", "检查定位销。", page=2),), document_version="A2")])
+    response = {"status": "answerable", "answer": "检查定位销。", "clarifying_question": "",
+                "evidence_quotes": ["检查定位销"]}
+    with patch.object(app[1], "complete_json", return_value=response):
+        send(app, event("cited", text="演示 PFMEA 如何检查定位销？"))
+    assert "演示 PFMEA｜版本：A2｜第 2 页" in app[2].replies[-1][1]
+    response["evidence_quotes"] = ["虚构原文"]
+    with patch.object(app[1], "complete_json", return_value=response):
+        send(app, event("ungrounded", text="演示 PFMEA 如何检查定位销？"))
+    assert "【待确认】" in app[2].replies[-1][1]
+
+
+def test_quality_partial_report_with_unavailable_requested_standard(app):
+    send(app, event("missing-standard", text="根据《演示规格》生成FA报告：抽检发现黑屏"))
+    body = report_text(report_doc(app[2]))
+    assert "抽检发现黑屏" in body and "所请求的知识库依据未核实" in body
+
+
+def test_quality_draft_keeps_confirmed_and_suspected_causes_separate(app):
+    send(app, event("mixed-causes", text="生成RCA报告：工程师确认根因：治具磨损；疑似接触不良"))
+    body = report_text(report_doc(app[2]))
+    assert "工程师确认记录：工程师确认根因：治具磨损" in body
+    assert "【可能原因／待确认】：疑似接触不良" in body
+
+
+def test_quality_review_received_during_upload_replies_with_word_after_parse(app):
+    from feishu_rag.report_document import QUALITY_SECTIONS
+    reply = {key: {"quote": "", "finding": "尚待复核", "action": "补原始记录"} for key in QUALITY_SECTIONS}
+    app[2].on_download = lambda: send(app, event("review-in-flight", text="审核附件中的8D报告"))
+    with patch.object(app[1], "complete_json", return_value=reply) as model, patch(
+            "feishu_rag.web.parse_attachment", return_value=ParsedAttachment("合成调查记录", ())):
+        send(app, event("pptx-input", "file", filename="试验.pptx"))
+    messages = [text for mid, text in app[2].replies if mid == "review-in-flight"]
+    assert "正在处理" in messages[0] and "file-output" in messages
+    assert "审核意见" in report_text(report_doc(app[2])) and model.call_count == 1

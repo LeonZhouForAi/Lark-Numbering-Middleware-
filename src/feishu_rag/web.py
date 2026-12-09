@@ -61,7 +61,9 @@ def _fulltext_is_current(answer: Any, store: Any, workspace=None, actor=None, ch
         ) and (revision is None or store.knowledge_revision() == revision))
     source_id = getattr(answer, "document_source_id", "")
     if not source_id:
-        return getattr(answer, "markdown", None) is None
+        revision = getattr(answer, "knowledge_revision", None)
+        return getattr(answer, "markdown", None) is None and (
+            revision is None or (store is not None and store.knowledge_revision() == revision))
     checker = getattr(store, "fulltext_snapshot_valid", None)
     return callable(checker) and checker(
         source_id, getattr(answer, "document_checksum", ""),
@@ -146,6 +148,27 @@ def _reply_to_deferred_review(workspace, rag, feishu, actor, chat, pending):
         current = workspace.active(actor, chat)
         if current and current["id"] == task_id:
             feishu.reply_text(message_id, "PPT 未能完成处理，未执行自动审核。请核对上传提示后重新上传。")
+        return
+    document = parse_document_request(pending["prompt"])
+    if document and document.review and document.attachment:
+        task = workspace.active(actor, chat)
+        if not task or (task["id"], task["revision"]) != (task_id, revision):
+            return
+        answer = rag.answer_document(document, task=task)
+        if not workspace.task_snapshot_valid(actor, chat, task_id, revision):
+            return
+        if answer.docx and _fulltext_is_current(answer, rag.store, workspace, actor, chat):
+            file_key = feishu.upload_docx(answer.filename, answer.docx)
+            if not _fulltext_is_current(answer, rag.store, workspace, actor, chat):
+                return
+            updated = workspace.finish_word_report(actor, chat, task_id, revision)
+            if updated is None or not _fulltext_is_current(replace(answer, report_task_revision=updated),
+                                                          rag.store, workspace, actor, chat):
+                return
+            feishu.reply_file(message_id, file_key)
+        elif answer.docx:
+            return
+        feishu.reply_text(message_id, answer.text)
         return
     answer = AttachmentAnalysis(workspace, rag).answer(
         actor, chat, pending["prompt"], message_id, expected_task=(task_id, revision),
@@ -300,8 +323,14 @@ def handle_event(
             elif document is not None and document.attachment:
                 if actor_id and isinstance(chat_id, str) and chat_id.strip() and isinstance(store, IndexStore):
                     workspace = AttachmentWorkspace(store)
-                task = workspace.active(actor_id, chat_id) if workspace else None
-                answer = rag.answer_document(document, task=task)
+                if document.review and workspace:
+                    ppt_review = workspace.defer_ppt_review(actor_id, chat_id, message_id, question)
+                if ppt_review:
+                    answer = RagAnswer("PPT 正在处理，完成后会自动审核并回复这条消息。" if ppt_review == "queued"
+                                       else "这份 PPT 已有审核请求排队，处理完成后会回复原请求。", [])
+                else:
+                    task = workspace.active(actor_id, chat_id) if workspace else None
+                    answer = rag.answer_document(document, task=task)
             elif document is not None:
                 answer = rag.answer(question)
             elif (question and len(question) <= getattr(rag, "question_max_chars", 2000)

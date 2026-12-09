@@ -20,8 +20,8 @@ from .quality_lookup import control_values, instruction_sections, quality_lookup
 from .llm import DeepSeekError
 from .report_draft import REPORT_HELP, REPORT_NEEDS_FACTS, parse_report_request, references_attachment
 from .report_document import (
-    ReportEvidence, ReportIncomplete, ReportRequest, collect_report_evidence, parse_document_request,
-    plain as report_plain, render_eight_d, render_knowledge_report,
+    ReportEvidence, ReportIncomplete, ReportRequest, ReportSourceUnavailable, collect_report_evidence, parse_document_request,
+    plain as report_plain, render_eight_d, render_knowledge_report, render_quality_report,
 )
 from .store import IndexStore, quality_part_numbers
 
@@ -74,7 +74,7 @@ CAPABILITY_GUIDE = (
     "我会依据已收录资料回答，资料不足会说明，条件不清楚会请你补充。\n\n"
     "也可以先上传附件，再让我结合已有经验整理分析或资料草稿；附件仅用于你的本次任务，不自动入库。"
     "发送“附件怎么用”可查看格式、限制和清空方法。DWG暂不处理。\n"
-    "如果要写8D报告，在一条消息写入异常情况并加上“生成8D报告”，即可收到完整的 Word 草稿。"
+    "如果要写8D报告，在一条消息写入异常情况并加上“生成8D报告”，即可收到完整的 Word 草稿。也可生成 RCA 或 FA 报告；发送“审核8D报告：报告原文”可获取逐项审核意见。"
 )
 _CAPABILITY_QUERY_RE = re.compile(
     r"(?:请问|请|你好)?(?:你(?:都)?(?:能|可以|会)(?:做(?:些)?什么|干什么|干啥|帮我做什么)"
@@ -428,6 +428,10 @@ class RagService:
         faq_configured = self.faq_service is not None and bool(
             getattr(self.faq_service, "enabled", True)
         )
+        quality_qa = isinstance(self.store, IndexStore) and re.search(
+            r"图纸|规格|PFMEA|Control\s*Plan|控制计划|SOP|作业指导书|检验标准|历史案例|品质|质量|检验规范|SIP|(?<![a-z])WI(?![a-z])", question, re.I)
+        if quality_qa:
+            faq_configured = False  # Quality answers require traceable current evidence.
         personal_question = FaqService.contains_personal_identifier(question)
         if faq_configured and personal_question:
             try:
@@ -464,7 +468,7 @@ class RagService:
                     snapshot_revision,
                 )
                 return RagAnswer(
-                    "知识库中暂无依据，请换一种问法或联系文控管理员。",
+                    ("【待确认】" if quality_qa else "") + "知识库中暂无依据，请换一种问法或联系文控管理员。",
                     [],
                     "missing",
                 )
@@ -534,9 +538,16 @@ class RagService:
                     self.faq_service.record_rag_answer(observation)
                 except Exception:
                     pass
-            decision = self._validated_answer(
-                self.llm.complete_json(system_prompt, user_prompt, purpose="answer")
-            )
+            if quality_qa:
+                system_prompt = system_prompt.replace("且只能包含", "必须包含") + (
+                    "另加 evidence_quotes 字段，以字符串列表逐字引用支撑回答的原文短句。"
+                    "各项结论须有依据，无法核实则返回 insufficient。")
+            response = self.llm.complete_json(system_prompt, user_prompt, purpose="answer")
+            quotes = None
+            if quality_qa and isinstance(response, dict):
+                response = response.copy()
+                quotes = response.pop("evidence_quotes", None)
+            decision = self._validated_answer(response)
             if revision_supported:
                 revision_confirmed = True
                 try:
@@ -574,7 +585,7 @@ class RagService:
                         self.faq_service.record_rejected_answer(observation)
                     except Exception:
                         pass
-                return RagAnswer(INSUFFICIENT_ANSWER, citations, "insufficient")
+                return RagAnswer(("【待确认】" if quality_qa else "") + INSUFFICIENT_ANSWER, citations, "insufficient")
             cleaned = self._clean_answer(decision.answer)
             if cleaned in {INSUFFICIENT_ANSWER, UNSAFE_ANSWER}:
                 if faq_active and observation is not None:
@@ -595,6 +606,26 @@ class RagService:
                     self.faq_service.record_safe_answer(observation, cleaned)
                 except Exception:
                     pass
+            if quality_qa and cleaned not in {UNSAFE_ANSWER, INSUFFICIENT_ANSWER}:
+                labels = []
+                if not isinstance(quotes, list) or not quotes:
+                    return RagAnswer("【待确认】未定位到回答所依据的原文。", [], "insufficient")
+                for quote in quotes:
+                    hits = [r.chunk for r in context_results if isinstance(quote, str) and quote.strip() and quote in r.chunk.content]
+                    if not hits:
+                        return RagAnswer("【待确认】回答依据与可访问原文不一致。", [], "insufficient")
+                    for chunk in hits:
+                        row = self.store.connection.execute(
+                            "SELECT document_version FROM documents WHERE source_id=? AND lifecycle_state='current'",
+                            (chunk.source_id,)).fetchone()
+                        if row is None:
+                            return RagAnswer(UPDATING_ANSWER, [], "insufficient")
+                        label = f"{chunk.title}｜版本：{row['document_version'] or '待确认'}｜{chunk.location}"
+                        if self._unsafe_report_text(label):
+                            return RagAnswer(UNSAFE_ANSWER, [], "insufficient")
+                        if label not in labels:
+                            labels.append(label)
+                return RagAnswer(cleaned + "\n\n依据：\n" + "\n".join(labels), citations, knowledge_revision=snapshot_revision)
             return RagAnswer(cleaned, citations)
         return RagAnswer(UPDATING_ANSWER, [])
 
@@ -614,13 +645,21 @@ class RagService:
             report_plain(item["text"]) + ("\n转换提示：" + "；".join(item["warnings"]) if item["warnings"] else "")
             for item in task["materials"]
         ) if request.attachment and task else ()
+        if request.quality_format and not request.eight_d and not records and not materials:
+            return RagAnswer("请提供已知异常现象或调查记录，其他缺项会标在初稿相应段落。", [], "ambiguous")
         if request.eight_d and not records and not materials:
             return RagAnswer(REPORT_NEEDS_FACTS, [], "ambiguous")
         if any(self._unsafe_report_text(text) for text in (request.instruction, *materials)):
             return RagAnswer("未生成完整报告：请移除材料中的凭据或外链后再试。", [], "insufficient")
         revision = self.store.knowledge_revision()
         try:
-            evidence = collect_report_evidence(self.store, request, scope, self.min_relevance)
+            evidence = ()
+            if request.eight_d or not request.quality_format or request.needs_knowledge:
+                try:
+                    evidence = collect_report_evidence(self.store, request, scope, self.min_relevance)
+                except ReportSourceUnavailable:
+                    if not request.quality_format or not (records or materials):
+                        raise
             if request.eight_d and not request.named_sources:
                 evidence = tuple(
                     ReportEvidence(item.label, "此节选未复制，请在现行原件中核对。")
@@ -630,11 +669,19 @@ class RagService:
             if any(self._unsafe_report_text(item.label + "\n" + item.text) for item in evidence):
                 raise ReportIncomplete("相关资料包含不能复制的字段或外链，请缩小范围")
             if request.needs_knowledge and not evidence:
-                raise ReportIncomplete("未找到可访问且足够相关的现行资料，请指定资料名或补充材料")
+                if request.quality_format and (records or materials):
+                    request = replace(request, missing_basis=True)
+                else:
+                    raise ReportIncomplete("未找到可访问且足够相关的现行资料，请指定资料名或补充材料")
             if not request.eight_d and not evidence and not materials and not records:
                 raise ReportIncomplete("缺少明确报告主题或相关材料，请补充主题、用途或资料")
             request = replace(request, records=records)
-            if request.eight_d:
+            if request.quality_format and not request.eight_d:
+                if len(records) + sum(map(len, materials)) > 60000:
+                    raise ReportIncomplete("材料超出单份报告的处理范围，请按主题拆分")
+                document = render_quality_report(request, evidence, materials, self.llm, self._unsafe_report_text)
+                notice = "质量报告审核意见已生成，请按各项建议复核。" if request.review else "可编辑的质量报告初稿已生成，缺项已在对应段落备注，请责任工程师复核。"
+            elif request.eight_d:
                 document = render_eight_d(request, evidence, materials)
                 notice = "8D Word 报告草稿已生成为附件（D0–D8，待人工核对）。批次、影响范围、责任人、验证证据及签核请在正文核对或补充。"
             else:
@@ -673,7 +720,7 @@ class RagService:
         def text_if_current(text, status="answerable"):
             if self.store.knowledge_revision() != revision:
                 return RagAnswer(UPDATING_ANSWER, [], "insufficient")
-            return RagAnswer(text, [], status, knowledge_revision=revision)
+            return RagAnswer(("【待确认】" if status == "missing" else "") + text, [], status, knowledge_revision=revision)
 
         def unique_source(term):
             found = titles(term)
@@ -688,8 +735,11 @@ class RagService:
                 return found[0], None
             return found[0], rows[0]["markdown"]
 
-        def controlled_text(label, body):
-            value = f"{label}：\n{body}"
+        def controlled_text(label, body, title):
+            rows = self.store.fulltext_candidates(title, scope)
+            versions = {row["document_version"] for row in rows if row["title"] == title}
+            version = next(iter(versions)) if len(versions) == 1 else None
+            value = f"{label}：\n{body}\n\n依据：{title}｜版本：{version or '待确认'}"
             return text_if_current(value) if not self._unsafe_report_text(value) else text_if_current(UNSAFE_ANSWER, "insufficient")
 
         def render_instruction(sections):
@@ -709,7 +759,7 @@ class RagService:
             if "电测" in detail:
                 found = [t for t in found if "电测" in t]
             if len(found) == 1 and detail == "电测":
-                return self._answer_fulltext(FulltextRequest(found[0]), scope)
+                return self._answer_fulltext(FulltextRequest(found[0]), scope, show_version=True)
             if found:
                 note = f"\n\n当前追问：{detail}。请在对应原文中核对项目及适用范围。" if detail else ""
                 return text_if_current(list_titles("LB（联宝）可访问的通用 SIP", found) + note)
@@ -720,7 +770,7 @@ class RagService:
             if detail.split("/")[-1] == "电测":
                 standards = [title for title in found if "电测" in title]
                 if len(standards) == 1:
-                    return self._answer_fulltext(FulltextRequest(standards[0]), scope)
+                    return self._answer_fulltext(FulltextRequest(standards[0]), scope, show_version=True)
                 if standards:
                     return text_if_current(list_titles(f"{part} 电测 SIP", standards))
                 sops = titles("电测作业指导书")
@@ -732,7 +782,7 @@ class RagService:
                     sections = instruction_sections(md, "电测") if md else {}
                     if any(sections.values()):
                         heading = re.sub(r"\.md$", "", " ".join(title.split()), flags=re.I)
-                        return controlled_text(heading, boundary + "\n\n" + render_instruction(sections))
+                        return controlled_text(heading, boundary + "\n\n" + render_instruction(sections), title)
                     return text_if_current(
                         list_titles(f"{part} 电测作业指导书", sops)
                         + "\n未能核实电测工作表的作业步骤。可按完整文档名查阅原文；作业指导书不能代替 SIP。"
@@ -750,7 +800,7 @@ class RagService:
             }[kind]
             found = list(dict.fromkeys(title for term in terms for title in titles(term)))
             if len(found) == 1:
-                return self._answer_fulltext(FulltextRequest(found[0]), scope)
+                return self._answer_fulltext(FulltextRequest(found[0]), scope, show_version=True)
             if found:
                 return text_if_current(list_titles(f"{part} {label}", found))
             return text_if_current(f"{part} {detail or label}：知识库未找到可访问的现行{label}。需要该型号经批准的原件，不能用案例、工序指导书或抽检频次代替。", "missing")
@@ -765,7 +815,7 @@ class RagService:
                     else f"- {process or '原表项目'}：原表比较符号冲突，数值待文控核对。"
                     for process, value in rows[:8]
                 ]
-                return controlled_text(f"{part} {detail}（按工序区分，以控制计划版本为准）", "\n".join(lines))
+                return controlled_text(f"{part} {detail}（按工序区分，以控制计划版本为准）", "\n".join(lines), title)
             return text_if_current(f"{part} {detail}：未核实对应工序的受控数值。", "missing")
         if kind == "otp":
             title, md = unique_source("OTP烧录")
@@ -773,19 +823,19 @@ class RagService:
                 return self._answer_part_catalog(part, "OTP烧录", scope)
             sections = instruction_sections(md, "OTP") if md else {}
             if not any(sections.values()):
-                return self._answer_fulltext(FulltextRequest(title), scope)
+                return self._answer_fulltext(FulltextRequest(title), scope, show_version=True)
             if detail:
                 sections = {detail: sections[detail]}
             result = render_instruction(sections)
-            return controlled_text(f"OTP 烧录{detail or '概览'}（适用文件：{' '.join(title.split())}）", result + "\n\n图示与现场操作按现行原件核对。")
+            return controlled_text(f"OTP 烧录{detail or '概览'}（适用文件：{' '.join(title.split())}）", result + "\n\n图示与现场操作按现行原件核对。", title)
         title, md = unique_source("LCD大板来料检验指引")
         if title and detail == "异常反馈" and md:
             rows = [re.sub(r"^9\.1\.?\s*", "", s.strip()) for s in md.splitlines()
                     if re.match(r"^9\.1(?!\d)", s.strip()) and "异常" in s and "反馈" in s]
             if rows:
-                return controlled_text("LCD 大板来料检验：异常反馈", "\n".join(dict.fromkeys(rows)))
+                return controlled_text("LCD 大板来料检验：异常反馈", "\n".join(dict.fromkeys(rows)), title)
         if title:
-            return self._answer_fulltext(FulltextRequest(title), scope)
+            return self._answer_fulltext(FulltextRequest(title), scope, show_version=True)
         return text_if_current("未找到可访问的现行《LCD大板来料检验指引》。", "missing")
 
     def _answer_part_catalog(self, part: str, topic: str, scope: RetrievalScope | None, *, open_single=False) -> RagAnswer:
@@ -798,9 +848,9 @@ class RagService:
             if revision != self.store.knowledge_revision():
                 continue
             if not titles:
-                return RagAnswer(f"未找到 {part} 匹配的现行资料。请核对料号或工序关键词。", [], "missing")
+                return RagAnswer(f"【待确认】未找到 {part} 匹配的现行资料。请核对料号或工序关键词。", [], "missing")
             if open_single and len(titles) == 1:
-                return self._answer_fulltext(FulltextRequest(titles[0]), scope)
+                return self._answer_fulltext(FulltextRequest(titles[0]), scope, show_version=True)
             lines = "\n".join(f"{i}. {' '.join(title.split())[:160]}" for i, title in enumerate(titles[:15], 1))
             count = f"共 {len(titles)} 份" + ("，列出前 15 份" if len(titles) > 15 else "")
             return RagAnswer(
@@ -809,7 +859,7 @@ class RagService:
             )
         return RagAnswer(UPDATING_ANSWER, [], "insufficient")
 
-    def _answer_fulltext(self, request, scope: RetrievalScope | None) -> RagAnswer:
+    def _answer_fulltext(self, request, scope: RetrievalScope | None, *, show_version=False) -> RagAnswer:
         for attempt in range(2):
             try:
                 revision = self.store.knowledge_revision()
@@ -855,6 +905,8 @@ class RagService:
                     else:
                         warnings = json.loads(row["conversion_warnings"] or "[]")
                         notice = ("转换提示：" + "；".join(warnings) + "\n\n") if warnings else ""
+                        if show_version:
+                            notice = f"依据：{row['title']}｜版本：{row['document_version'] or '待确认'}\n\n" + notice
                         if len(markdown.encode("utf-8")) <= DIRECT_TEXT_MAX_BYTES:
                             answer = RagAnswer(notice + markdown, [])
                         else:
