@@ -25,6 +25,9 @@ def quality_lookup(question, previous=()):
     q = re.sub(r"\s+", "", normalized)
     if re.search(r"审核|审查|评审|生成|撰写|编写|制作|修改|刚上传|这份附件", q):
         return None
+    file_request = re.fullmatch(r"(.{3,90}?)调出附件", q)
+    if file_request and "CHECK" in file_request[1] and "SHEET" in file_request[1]:
+        return "", "check_sheet", file_request[1]
     parts = quality_part_numbers(question)
     if len(parts) > 1:
         return None

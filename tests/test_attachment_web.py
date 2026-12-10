@@ -815,3 +815,23 @@ def test_quality_review_received_during_upload_replies_with_word_after_parse(app
     messages = [text for mid, text in app[2].replies if mid == "review-in-flight"]
     assert "正在处理" in messages[0] and "file-output" in messages
     assert "审核意见" in report_text(report_doc(app[2])) and model.call_count == 1
+
+@pytest.mark.parametrize(("question", "name", "node"), [
+    ("140025全套图纸", "LCM-HJR140025D 全套图纸(1).dwg", "dwgToken"),
+    ("140025控制计划", "HBW-PZ-LCM-WI-046 A1 HJR140025D 控制计划(1).xlsx", "excelToken"),
+    ("LCD_TUC_check_sheet_ V1.0---可靠性 调出附件", "LCD_TUC_check_sheet_ V1.0---可靠性.xlsx", "sheetToken"),
+])
+def test_quality_original_uses_wiki_permissions(app, question, name, node):
+    app[0].apply_document_snapshot([PreparedDocument(
+        f"feishu:quality:{node}", name, f"wiki/quality/{node}", "hash", (), "quality",
+        parser_version="wiki-original-v1")])
+    send(app, event("original", text=question))
+    assert f"https://www.feishu.cn/wiki/{node}" in app[2].replies[-1][1]
+    hidden = app[3].answer(question, RetrievalScope(frozenset({"other"})))
+    assert node not in hidden.text and name not in hidden.text
+
+
+def test_quality_initial_report_writes_provided_records_in_eight_d(app):
+    send(app, event("initial", text="生成初版报告：型号：131003；不良现象：黑屏；不良比例：3：89；发生地点：客户端产线"))
+    body = report_text(report_doc(app[2]))
+    assert all(term in body for term in ("D2 问题描述", "131003", "黑屏", "3：89", "客户端产线", "比例两项各代表什么", "流出原因"))

@@ -203,6 +203,15 @@ def sync_wiki_space(
                     pending_parents.append(node_token)
                 if object_type == "file":
                     suffix = Path(title).suffix.lower()
+                    if suffix == ".dwg" or (suffix in {".xlsx", ".xls"} and
+                            re.search(r"控制计划|check[ _-]*sheet", title, re.I)):
+                        source_id = f"feishu:{space_id}:{node_token}"
+                        checksum = hashlib.sha256((title + ":" + object_token).encode()).hexdigest()
+                        prepared_updates.append(PreparedDocument(
+                            source_id, title, f"wiki/{space_id}/{node_token}", checksum, (), space_id,
+                            parser_version="wiki-original-v1"))
+                        retained_source_ids.add(source_id)
+                        continue
                     if suffix not in FEISHU_ATTACHMENT_SUFFIXES:
                         skipped += 1
                         continue

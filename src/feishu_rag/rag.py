@@ -748,6 +748,24 @@ class RagService:
                 for label, values in sections.items()
             )
 
+        if kind in {"drawing", "control", "check_sheet"}:
+            topic = {"drawing": "图纸", "control": "控制计划", "check_sheet": detail}[kind]
+            if kind == "check_sheet":
+                originals = self.store.fulltext_candidates(topic, scope, originals=True)
+            else:
+                originals = [row for title in self.store.part_catalog(part, topic, scope, originals=True)
+                             for row in self.store.fulltext_candidates(title, scope, originals=True) if row["title"] == title]
+            links = []
+            for row in originals:
+                node = re.fullmatch(r"feishu:[^:]+:([A-Za-z0-9]+)", row["source_id"])
+                suffixes = (".dwg",) if kind == "drawing" else (".xlsx", ".xls")
+                if node and row["title"].lower().endswith(suffixes) and not self._unsafe_report_text(row["title"]):
+                    links.append(f"{row['title']}\nhttps://www.feishu.cn/wiki/{node[1]}")
+            if links:
+                prefix = "打开原件（按飞书文件权限访问）" if len(links) == 1 else "匹配到多份原件，请核对版本"
+                return text_if_current(prefix + "：\n" + "\n".join(links))
+            if kind == "check_sheet":
+                return text_if_current("未定位到该名称的可访问检查表原件，请核对所在知识空间及文件名。", "missing")
         if kind in {"model", "control"}:
             return self._answer_part_catalog(part, "控制计划" if kind == "control" else "", scope, open_single=kind == "control")
         if kind in {"sop", "incoming_inspection"}:

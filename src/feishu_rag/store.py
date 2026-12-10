@@ -952,7 +952,7 @@ class IndexStore:
         )
         return True
 
-    def part_catalog(self, part: str, topic: str, scope: RetrievalScope | None) -> list[str]:
+    def part_catalog(self, part: str, topic: str, scope: RetrievalScope | None, *, originals=False) -> list[str]:
         """List only current documents with an exact model in the visible title."""
         allowed = None if scope is None else scope.allowed_space_ids
         if allowed is not None and not allowed:
@@ -962,6 +962,7 @@ class IndexStore:
             "AND NOT EXISTS (SELECT 1 FROM document_versions v "
             "WHERE v.source_id=documents.source_id AND v.lifecycle_state!='current')"
         )
+        sql += " AND parser_version " + ("=" if originals else "!=") + " 'wiki-original-v1'"
         params = (f"%{part}%",)
         if allowed is not None:
             spaces = tuple(sorted(allowed))
@@ -1001,7 +1002,7 @@ class IndexStore:
                 self.connection.execute("DELETE FROM quality_query_context WHERE context_key=?", (key,))
 
     def fulltext_candidates(
-        self, query: str, scope: RetrievalScope | None = None,
+        self, query: str, scope: RetrievalScope | None = None, *, originals=False,
     ) -> list[sqlite3.Row]:
         """Read current metadata and checksum-matching Markdown in one snapshot."""
         allowed = None if scope is None else scope.allowed_space_ids
@@ -1013,6 +1014,7 @@ class IndexStore:
             "LEFT JOIN document_markdown m ON m.source_id=d.source_id AND m.checksum=d.checksum "
             "WHERE d.lifecycle_state='current'"
         )
+        sql += " AND d.parser_version " + ("=" if originals else "!=") + " 'wiki-original-v1'"
         parameters = ()
         if allowed is not None:
             parameters = tuple(sorted(allowed))

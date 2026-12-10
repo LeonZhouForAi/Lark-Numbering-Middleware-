@@ -1039,3 +1039,21 @@ class FeishuSyncTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_original_wiki_file_is_searchable_then_removed_on_sync(tmp_path):
+    from unittest.mock import Mock
+    store = IndexStore(tmp_path / "index.db")
+    client = Mock()
+    page = {"items": [{"node_token": "abc123", "obj_token": "file123", "obj_type": "file",
+                       "title": "HJR140025D 全套图纸.dwg", "has_child": False}], "has_more": False}
+    client.list_wiki_nodes.return_value = {"data": page}
+    try:
+        sync_wiki_space("quality", client, store, preheat_enabled=False)
+        assert store.part_catalog("140025", "图纸", None, originals=True) == ["HJR140025D 全套图纸.dwg"]
+        assert not store.part_catalog("140025", "图纸", None)
+        client.download_file.assert_not_called()
+        page["items"] = []
+        sync_wiki_space("quality", client, store, preheat_enabled=False)
+        assert not store.part_catalog("140025", "图纸", None, originals=True)
+    finally:
+        store.close()

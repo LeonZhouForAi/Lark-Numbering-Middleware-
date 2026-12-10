@@ -101,6 +101,8 @@ def parse_document_request(question: str) -> ReportRequest | None:
         return None
     records = "\n".join(v.strip("，,；;。！!？?：:\n ") for v in (before, after) if v.strip("，,；;。！!？?：:\n "))
     eight_d = _EIGHT_D.search(title) is not None
+    if title in {"初版报告", "报告初稿"} and re.search(r"不良现象|客诉|质量异常", records):
+        eight_d = True
     if eight_d:
         title = "8D 品质异常处理报告"
     elif title in _TITLE_GENERIC and records:
@@ -357,6 +359,8 @@ def render_eight_d(request: ReportRequest, evidence: tuple[ReportEvidence, ...],
     doc.add_paragraph("以下为员工输入，未复核。统计口径按原报保留；不依据数量和百分比倒推检验总数。")
     if record:
         doc.add_paragraph(record)
+    if re.search(r"不良比例\s*[:：]\s*\d+\s*[:：]\s*\d+", case_records):
+        doc.add_paragraph("【待确认】请说明原报比例两项各代表什么、数量单位、样本来源及统计时段。")
     if materials:
         doc.add_paragraph(section_records("问题描述", "\n".join(materials)))
         doc.add_paragraph("本次附件的提取记录见附录。图表及 OCR 内容须对原件复核。")
