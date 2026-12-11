@@ -17,6 +17,7 @@ from .faq import FaqService
 from .feishu_client import FeishuAPIError, FeishuClient, FeishuReplyNotSentError
 from .llm import DeepSeekClient
 from .quality_lookup import quality_lookup
+from .quality_learning import STEPS, study_answer, study_request
 from .rag import RagAnswer, RagService, UPDATING_ANSWER, is_knowledge_document_lookup
 from .report_draft import parse_report_request
 from .report_document import parse_document_request
@@ -313,12 +314,19 @@ def handle_event(
             document = (parse_document_request(question)
                         if valid_question else None)
             quality = None
+            study = None
             if valid_question and actor_id and isinstance(chat_id, str) and chat_id.strip() and isinstance(store, IndexStore):
                 previous = store.quality_context(actor_id, chat_id)
-                quality = quality_lookup(question, previous)
-                if quality or previous:
+                study = study_request(question, previous) if attachment is None else None
+                if study is not None:
+                    store.remember_quality_context(actor_id, chat_id, ("", "learning", str(study.day)) if 0 <= study.day <= len(STEPS) else previous)
+                else:
+                    quality = quality_lookup(question, previous)
+                if study is None and (quality or previous):
                     store.remember_quality_context(actor_id, chat_id, quality)
-            if question == "附件怎么用":
+            if study is not None:
+                answer = study_answer(rag, study)
+            elif question == "附件怎么用":
                 answer = RagAnswer(ATTACHMENT_HELP, [])
             elif document is not None and document.attachment:
                 if actor_id and isinstance(chat_id, str) and chat_id.strip() and isinstance(store, IndexStore):
@@ -364,6 +372,13 @@ def handle_event(
             if answer is None:
                 answer = rag.answer(question)
             answer_text = answer.text
+        image_key = None
+        lesson_image = getattr(answer, "lesson_image", None)
+        if lesson_image and _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
+            try:
+                image_key = feishu.upload_lesson_image(lesson_image)
+            except FeishuAPIError:
+                answer_text += "\n辅助图上传未获飞书确认。"
         markdown = getattr(answer, "markdown", None)
         docx = getattr(answer, "docx", None)
         if docx is not None and _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
@@ -374,7 +389,7 @@ def handle_event(
         elif markdown is not None:
             file_key = feishu.upload_markdown(getattr(answer, "filename", "document.md"), markdown)
         if not _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
-            file_key, answer_text = None, UPDATING_ANSWER
+            file_key, image_key, answer_text = None, None, UPDATING_ANSWER
     except Exception:
         release_owned_claim()
         raise
@@ -385,7 +400,7 @@ def handle_event(
     reply_started = False
     try:
         if not _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
-            file_key, answer_text = None, UPDATING_ANSWER
+            file_key, image_key, answer_text = None, None, UPDATING_ANSWER
         if file_key is not None and docx is not None and answer.report_task_id:
             updated = workspace.finish_word_report(actor_id, chat_id, answer.report_task_id, answer.report_task_revision)
             if updated is None or not _fulltext_is_current(
@@ -398,7 +413,10 @@ def handle_event(
         if isinstance(answer, AttachmentAnswer):
             # Model/upload text is data, not permission to notify chat members.
             answer_text = re.sub(r"<\s*at\b", "＜at", answer_text, flags=re.I)
-        feishu.reply_text(message_id, answer_text)
+        if image_key:
+            feishu.reply_illustrated_lesson(message_id, answer_text, image_key)
+        else:
+            feishu.reply_text(message_id, answer_text)
     except FeishuReplyNotSentError:
         if reply_started:
             complete_owned_claim()

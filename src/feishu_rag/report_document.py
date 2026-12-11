@@ -284,6 +284,14 @@ def section_records(section, records):
     return "\\n".join(labeled) + "\\n【待核对】" + missing
 
 
+SQE_EVIDENCE_RULE = (
+    "区分观察到的失效现象、可能机理和已验证根因。若材料提出了具体假设，指出已有支持证据、"
+    "最有区分力的一项对照验证，以及什么结果支持或削弱该假设；结果未提供就留待确认。"
+    "单纯加严检查或全检归入围堵或检出控制。只有措施能消除发生原因且有验证依据时，才写成有效的永久纠正措施。"
+    "资料很少时只提下一步，不罗列机理。未提供的材料不能据此判为未执行或报告漏写。"
+)
+
+
 def render_quality_report(request, evidence, materials, llm, is_unsafe):
     doc = _new_report(request.title)
     if request.missing_basis:
@@ -297,7 +305,7 @@ def render_quality_report(request, evidence, materials, llm, is_unsafe):
             "输出JSON，以每个项目名为键，值为对象，quote为材料中的连续逐字原文，无相关内容用空串，"
             "finding指出证据支持的范围或具体逻辑问题，action给出需要补充的记录或修改建议。"
             "不编造事实、规格、数据或根因。意见供工程师复核。")
-        result = llm.complete_json(rules, json.dumps({"项目": list(QUALITY_SECTIONS), "材料": inputs},
+        result = llm.complete_json(rules + SQE_EVIDENCE_RULE, json.dumps({"项目": list(QUALITY_SECTIONS), "材料": inputs},
                                    ensure_ascii=False), purpose="document_report", max_tokens=4000)
         if not isinstance(result, dict) or set(result) != set(QUALITY_SECTIONS):
             raise ReportIncomplete("审核结果缺项，请重试")
@@ -362,7 +370,7 @@ def render_model_eight_d(request, evidence, materials, llm, is_unsafe):
         "D5到D8若无本案记录，正文只陈述“措施/实施/验证/签核状态待确认”，备注用条件句说明下一步。仅凭缺少记录不得断言阶段尚未启动、未实施或未结案。有实绩则写入正文。"
         "D6写明验证还缺哪些样本、判据和结果。避免重复事实，不将推测或建议写成实绩。"
     )
-    result = llm.complete_json(rules, json.dumps(payload, ensure_ascii=False),
+    result = llm.complete_json(rules + SQE_EVIDENCE_RULE, json.dumps(payload, ensure_ascii=False),
                                purpose="eight_d_generation", max_tokens=5000)
     if not isinstance(result, dict) or set(result) != set(sections):
         raise ReportIncomplete("8D正文返回的章节不完整")

@@ -883,3 +883,39 @@ def test_m4_eight_d_keeps_requested_source_in_model_and_word(app):
     assert body in json.loads(model.call_args.args[1])["参考文件节选（不能作为本案实绩）"]
     text = report_text(report_doc(app[2]))
     assert title in text and body in text and "版本 A1" in text
+
+def test_learning_catalog_choice_picture_and_context(app):
+    from io import BytesIO
+    from PIL import Image
+    send(app, event("study-menu", text="今日学习"))
+    menu = app[2].replies[-1][1]
+    assert "第1天" in menu and "第5天" in menu and app[1].calls == 0
+    content = {"lesson": "记录终检现象，先核对送检总数。自测：能计算不良率吗？答：不能。",
+               "labels": ["终检黑屏", "两件异常品", "送检总数", "编号可追溯"]}
+    with patch.object(app[1], "complete_json", return_value=content) as model, patch.object(
+            app[2], "upload_lesson_image", create=True, return_value="img-1") as upload, patch.object(
+            app[2], "reply_illustrated_lesson", create=True) as reply:
+        send(app, event("day-selected", text="1"))
+        assert model.call_args.kwargs["purpose"] == "quality_learning"
+        assert Image.open(BytesIO(upload.call_args.args[0])).size == (1080, 510)
+        assert "第1天" in reply.call_args.args[1] and reply.call_args.args[2] == "img-1"
+        send(app, event("next-text", text="下一课，只要文字"))
+        assert "第2天" in app[2].replies[-1][1] and upload.call_count == 1
+    from feishu_rag.quality_learning import study_request
+    assert study_request("1", app[0].quality_context("other", "chat-a")) is None
+    assert study_request("140025", app[0].quality_context("user-a", "chat-a")) is None
+    assert study_request("第3天：终检发现黑屏").topic == "终检发现黑屏"
+
+
+def test_learning_source_and_missing_document(app):
+    from feishu_rag.quality_learning import study_answer, Study
+    from feishu_rag.models import RetrievalScope
+    part = "终检员记录产品编号。"
+    app[0].apply_document_snapshot([PreparedDocument(
+        "doc", "终检学习说明", "doc", "hash", (Chunk("doc", "doc", "终检学习说明", part),),
+        space_id="quality", markdown=part, document_version="B0")])
+    with patch.object(app[1], "complete_json", return_value={"lesson": "核对样品编号。", "labels": ["现象","范围","数据","描述"]}) as model:
+        result = study_answer(app[3], Study(1, "《终检学习说明》", True), RetrievalScope(frozenset({"other"})))
+        assert result.status == "missing" and model.call_count == 0
+        send(app, event("learn-doc", text="学习《终检学习说明》，纯文字"))
+        assert part in model.call_args.args[1] and "版本 B0" in app[2].replies[-1][1]

@@ -190,6 +190,7 @@ class RagAnswer:
     docx: bytes | None = None
     report_task_id: str = ""
     report_task_revision: int | None = None
+    lesson_image: bytes | None = None
 
 
 @dataclass(frozen=True)

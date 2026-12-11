@@ -262,9 +262,29 @@ class FeishuClient:
             f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{part_name}"\r\n'
             f'Content-Type: {mime_type}\r\n\r\n'
         ).encode("utf-8") + body + f"\r\n--{boundary}--\r\n".encode("ascii")
+        return self._upload_media_key(token, boundary, payload, "files", "file_key")
+
+    def upload_lesson_image(self, body: bytes) -> str:
+        token = self.tenant_access_token()
+        boundary = "hbw-" + uuid.uuid4().hex
+        payload = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="image_type"\r\n\r\nmessage\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="lesson.png"\r\n'
+            'Content-Type: image/png\r\n\r\n'
+        ).encode("ascii") + body + f"\r\n--{boundary}--\r\n".encode("ascii")
+        return self._upload_media_key(token, boundary, payload, "images", "image_key")
+
+    def reply_illustrated_lesson(self, message_id, text, image_key):
+        body = {"zh_cn": {"title": "", "content": [[{"tag": "text", "text": text}],
+                                                    [{"tag": "img", "image_key": image_key}]]}}
+        self._raw_request("POST", f"/open-apis/im/v1/messages/{message_id}/reply",
+                          {"msg_type": "post", "content": json.dumps(body, ensure_ascii=False)},
+                          token=self.tenant_access_token(), retryable=False)
+
+    def _upload_media_key(self, token, boundary, payload, resource, key_field):
         try:
             status, raw = self._file_transport(
-                self.base_url + "/open-apis/im/v1/files",
+                self.base_url + "/open-apis/im/v1/" + resource,
                 {"Authorization": f"Bearer {token}", "Content-Type": f"multipart/form-data; boundary={boundary}"},
                 payload, self.timeout,
             )
@@ -274,9 +294,9 @@ class FeishuClient:
         if status >= 400 or not isinstance(data, dict) or data.get("code") != 0:
             raise FeishuAPIError("飞书未确认附件上传成功")
         response_data = data.get("data")
-        key = response_data.get("file_key") if isinstance(response_data, dict) else None
+        key = response_data.get(key_field) if isinstance(response_data, dict) else None
         if not isinstance(key, str) or not key:
-            raise FeishuAPIError("附件上传缺少 file_key")
+            raise FeishuAPIError("媒体上传未返回资源标识")
         return key
 
     def reply_file(self, message_id: str, file_key: str) -> None:
