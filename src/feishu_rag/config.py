@@ -184,13 +184,17 @@ class Settings:
         strategy_version = env.get("RAG_CHUNK_STRATEGY_VERSION", "hybrid-v4").strip()
         if not strategy_version:
             raise ConfigError("RAG_CHUNK_STRATEGY_VERSION 不能为空")
+        provider = env.get("RAG_LLM_PROVIDER", "deepseek").strip().lower()
+        if provider not in {"deepseek", "minimax"}:
+            raise ConfigError("RAG_LLM_PROVIDER 仅支持 deepseek、minimax")
+        minimax = provider == "minimax"
         return cls(
-            deepseek_api_key=_required(env, "DEEPSEEK_API_KEY"),
+            deepseek_api_key=_required(env, "MINIMAX_API_KEY" if minimax else "DEEPSEEK_API_KEY"),
             feishu_app_id=_required(env, "FEISHU_APP_ID"),
             feishu_app_secret=_required(env, "FEISHU_APP_SECRET"),
             feishu_verification_token=env.get("FEISHU_VERIFICATION_TOKEN", "").strip(),
-            deepseek_base_url=env.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/"),
-            deepseek_model=env.get("DEEPSEEK_MODEL", "deepseek-v4-flash").strip(),
+            deepseek_base_url="https://api.minimax.cn/v1" if minimax else env.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/"),
+            deepseek_model="MiniMax-M4" if minimax else env.get("DEEPSEEK_MODEL", "deepseek-v4-flash").strip(),
             feishu_encrypt_key=env.get("FEISHU_ENCRYPT_KEY", "").strip(),
             feishu_space_id=env.get("FEISHU_SPACE_ID", "").strip(),
             rag_db_path=env.get("RAG_DB_PATH", "./data/rag.sqlite3").strip(),
@@ -206,7 +210,7 @@ class Settings:
             rag_semantic_chunking=_as_bool(
                 env.get("RAG_SEMANTIC_CHUNKING", "true"), "RAG_SEMANTIC_CHUNKING"
             ),
-            deepseek_chunk_model=env.get("DEEPSEEK_CHUNK_MODEL", "deepseek-v4-flash").strip(),
+            deepseek_chunk_model="MiniMax-M4" if minimax else env.get("DEEPSEEK_CHUNK_MODEL", "deepseek-v4-flash").strip(),
             deepseek_chunk_batch_chars=chunk_batch_chars,
             rag_chunk_strategy_version=strategy_version,
             api_retry_max_attempts=retry_max_attempts,

@@ -76,3 +76,17 @@ def test_complete_json_preserves_http_error_categories(status: int) -> None:
 
     with pytest.raises(DeepSeekError):
         client.complete_json("system", "user")
+
+def test_m4_stream_uses_medium_and_only_final_content():
+    from feishu_rag.llm import _stream_completion
+    lines = [
+        b'data: {"model":"MiniMax-M4","choices":[{"delta":{"reasoning_content":"not user text"}}]}',
+        b'data: {"choices":[{"delta":{"content":"{\\"ok\\":true}"},"finish_reason":"stop"}]}',
+        b'data: {"choices":[],"usage":{"total_tokens":12}}',
+        b'data: [DONE]',
+    ]
+    transport = FakeTransport(_stream_completion(lines))
+    client = DeepSeekClient("dummy", "https://api.minimax.cn/v1", "MiniMax-M4", transport=transport)
+    assert client.complete_json("test", "test") == {"ok": True}
+    assert transport.payload["reasoning_effort"] == "medium" and transport.payload["stream"]
+    assert "thinking" not in transport.payload

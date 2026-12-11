@@ -25,6 +25,30 @@ class _DeepSeekNetworkError(RuntimeError):
     pass
 
 
+def _stream_completion(lines):
+    parts = []
+    usage = {}
+    finish = None
+    model = None
+    for line in lines:
+        if not line.startswith(b"data:"):
+            continue
+        raw = line[5:].strip()
+        if raw == b"[DONE]":
+            break
+        event = json.loads(raw)
+        model = event.get("model") or model
+        usage = event.get("usage") or usage
+        for choice in event.get("choices") or ():
+            content = choice.get("delta", {}).get("content")
+            if content:
+                parts.append(content)
+            finish = choice.get("finish_reason") or finish
+    return json.dumps({"model": model, "usage": usage, "choices": [
+        {"message": {"content": "".join(parts)}, "finish_reason": finish}
+    ]}).encode()
+
+
 def _urllib_transport(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> tuple[int, bytes]:
     request = urllib.request.Request(
         url,
@@ -34,7 +58,7 @@ def _urllib_transport(url: str, headers: dict[str, str], payload: dict[str, Any]
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, response.read()
+            return response.status, _stream_completion(response) if payload.get("stream") else response.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -96,6 +120,15 @@ class DeepSeekClient:
         )
 
     def _chat_completion(self, payload: dict[str, Any], purpose: str) -> str:
+        minimax = self.model == "MiniMax-M4" and self.base_url == "https://api.minimax.cn/v1"
+        if minimax:
+            payload.pop("temperature", None)
+            payload.pop("thinking", None)
+            if payload.pop("response_format", None):
+                payload["messages"][0]["content"] += "\n仅返回一个合法 JSON 对象，不使用 Markdown 代码块。"
+            payload.update(stream=True, reasoning_effort="medium", max_tokens=24576,
+                           stream_options={"include_usage": True})
+
         def request() -> tuple[int, bytes]:
             return self._transport(
                 f"{self.base_url}/chat/completions",
@@ -104,38 +137,41 @@ class DeepSeekClient:
                     "Content-Type": "application/json",
                 },
                 payload,
-                self.timeout,
+                max(self.timeout, 180) if minimax else self.timeout,
             )
 
+        provider = "MiniMax" if minimax else "DeepSeek"
         try:
             status, raw = request()
         except Exception as exc:
             raise DeepSeekError(
-                "DeepSeek 请求结果不明，已停止自动重试；费用请以服务商账单为准"
+                f"{provider} 请求结果不明，已停止自动重试；费用请以服务商账单为准"
             ) from exc
         if status == 401:
-            raise DeepSeekError("DeepSeek API Key 无效或已过期")
+            raise DeepSeekError(f"{provider} API Key 无效或已过期")
         if status == 429:
-            raise DeepSeekError("DeepSeek API 额度或频率受限，请稍后重试")
+            raise DeepSeekError(f"{provider} API 额度或频率受限，请稍后重试")
         if status >= 500:
-            raise DeepSeekError("DeepSeek 服务暂时不可用，请稍后重试")
+            raise DeepSeekError(f"{provider} 服务暂时不可用，请稍后重试")
         if status >= 400:
-            raise DeepSeekError(f"DeepSeek API 请求失败（HTTP {status}）")
+            raise DeepSeekError(f"{provider} API 请求失败（HTTP {status}）")
         try:
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
                 raise TypeError
+            if minimax and data.get("model") != self.model:
+                raise DeepSeekError("服务商返回的模型与配置不符")
             self._record_usage(data, purpose)
             choice = data["choices"][0]
             if not isinstance(choice, dict):
                 raise TypeError("模型选择项无效")
-            if purpose == "document_report" and choice.get("finish_reason") != "stop":
+            if (minimax or purpose == "document_report") and choice.get("finish_reason") != "stop":
                 raise DeepSeekError("报告正文章节未确认完整结束")
             content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise DeepSeekError("DeepSeek 返回了无法解析的结果") from exc
+            raise DeepSeekError(f"{provider} 返回了无法解析的结果") from exc
         if not isinstance(content, str) or not content.strip():
-            raise DeepSeekError("DeepSeek 返回了空答案")
+            raise DeepSeekError(f"{provider} 返回了空答案")
         return content.strip()
 
     def complete(

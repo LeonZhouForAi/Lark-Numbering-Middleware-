@@ -317,3 +317,5 @@ python -m feishu_rag.sync --space-id 7678687286343273653 --db data/rag.sqlite3  
 - 上述校验针对已经同步到索引的来源状态；未接入飞书在线文档事件，云端删除或撤权需先同步索引，不将本地快照检查当作云端实时权限事件处理。
 
 长连接适配器依赖 `lark-oapi==1.7.3` 的私有 ACK 契约。升级 SDK 必须显式修改锁定版本，并通过 `tests/test_lark_sdk_contract.py` 的真实 SDK 合约测试后才能发布。
+
+启用 MiniMax M4 时，在受控的服务环境文件中设置 `RAG_LLM_PROVIDER=minimax` 和 `MINIMAX_API_KEY`。对话、报告及语义分段共用国内开放平台接口和中等思考量。未设置服务商时沿用 DeepSeek 配置。
