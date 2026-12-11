@@ -848,3 +848,18 @@ def test_named_sop_retrieved_during_attachment_task(app, query):
     assert "来料检验正文" in feishu.replies[-1][1] and llm.calls == 0
     assert rag.answer_named_document(query, RetrievalScope(frozenset({"other"}))) is None
     assert AttachmentWorkspace(store).active("user-a", "chat-a")["revision"] == previous["revision"]
+
+def test_m4_writes_eight_d_sections_with_inline_gaps(app):
+    from feishu_rag.report_document import EIGHT_D_HEADINGS
+    app[1].model = "MiniMax-M4"
+    response = {f"D{i}": {"body": f"{title}正文", "missing": f"{title}记录"} for i, title in enumerate(EIGHT_D_HEADINGS)}
+    response["D2"]["body"] = "终检发现2件黑屏。"
+    with patch.object(app[1], "complete_json", return_value=response) as model:
+        send(app, event("generated", text="生成8D报告：终检发现2件黑屏"))
+        assert model.call_count == 1 and model.call_args.kwargs["purpose"] == "eight_d_generation"
+        assert "终检发现2件黑屏" in model.call_args.args[1]
+        ps = [p.text for p in report_doc(app[2]).paragraphs]
+        assert ps[ps.index("D2 问题描述")+1:ps.index("D2 问题描述")+3] == ["终检发现2件黑屏。", "【待补充】问题描述记录"]
+        del response["D4"]
+        send(app, event("incomplete-draft", text="生成8D报告：终检发现2件黑屏"))
+        assert len(app[2].files) == 1 and "章节不完整" in app[2].replies[-1][1]

@@ -21,7 +21,7 @@ from .llm import DeepSeekError
 from .report_draft import REPORT_HELP, REPORT_NEEDS_FACTS, parse_report_request, references_attachment
 from .report_document import (
     ReportEvidence, ReportIncomplete, ReportRequest, ReportSourceUnavailable, collect_report_evidence, parse_document_request,
-    plain as report_plain, render_eight_d, render_knowledge_report, render_quality_report,
+    plain as report_plain, render_eight_d, render_model_eight_d, render_knowledge_report, render_quality_report,
 )
 from .store import IndexStore, quality_part_numbers
 
@@ -685,7 +685,10 @@ class RagService:
                 document = render_quality_report(request, evidence, materials, self.llm, self._unsafe_report_text)
                 notice = "质量报告审核意见已生成，请按各项建议复核。" if request.review else "可编辑的质量报告初稿已生成，缺项已在对应段落备注，请责任工程师复核。"
             elif request.eight_d:
-                document = render_eight_d(request, evidence, materials)
+                if getattr(self.llm, "model", None) == "MiniMax-M4":
+                    document = render_model_eight_d(request, evidence, materials, self.llm, self._unsafe_report_text)
+                else:
+                    document = render_eight_d(request, evidence, materials)
                 notice = "8D Word 报告草稿已生成为附件（D0–D8，待人工核对）。批次、影响范围、责任人、验证证据及签核请在正文核对或补充。"
             else:
                 evidence += tuple(ReportEvidence(f"本次附件提取记录 {i}（未复核）", text) for i, text in enumerate(materials, 1))
