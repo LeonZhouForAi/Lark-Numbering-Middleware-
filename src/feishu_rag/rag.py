@@ -395,6 +395,9 @@ class RagService:
         fulltext_request = parse_fulltext_request(question)
         if fulltext_request is not None:
             return self._answer_fulltext(fulltext_request, scope)
+        named_document = self.answer_named_document(question, scope)
+        if named_document is not None:
+            return named_document
         quality = quality_lookup(question) if isinstance(self.store, IndexStore) else None
         if quality:
             return self.answer_quality_lookup(quality, scope)
@@ -877,11 +880,21 @@ class RagService:
             )
         return RagAnswer(UPDATING_ANSWER, [], "insufficient")
 
-    def _answer_fulltext(self, request, scope: RetrievalScope | None, *, show_version=False) -> RagAnswer:
+    def answer_named_document(self, question, scope=None):
+        if not isinstance(self.store, IndexStore) or references_attachment(question):
+            return None
+        return self._answer_fulltext(FulltextRequest(question), scope, show_version=True, exact_only=True)
+
+    def _answer_fulltext(self, request, scope: RetrievalScope | None, *, show_version=False, exact_only=False):
         for attempt in range(2):
             try:
                 revision = self.store.knowledge_revision()
-                rows = self.store.fulltext_candidates(request.target, scope)
+                if exact_only:
+                    rows = self.store.fulltext_candidates(request.target, scope, exact_only=True)
+                    if not rows:
+                        return None
+                else:
+                    rows = self.store.fulltext_candidates(request.target, scope)
                 same_name = len(rows) > 1 and all(row["title"] == rows[0]["title"] for row in rows[1:])
                 if same_name and rows[0]["markdown"] and all(
                     (row["markdown"], row["document_version"], row["conversion_warnings"])

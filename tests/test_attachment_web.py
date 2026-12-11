@@ -835,3 +835,16 @@ def test_quality_initial_report_writes_provided_records_in_eight_d(app):
     send(app, event("initial", text="生成初版报告：型号：131003；不良现象：黑屏；不良比例：3：89；发生地点：客户端产线"))
     body = report_text(report_doc(app[2]))
     assert all(term in body for term in ("D2 问题描述", "131003", "黑屏", "3：89", "客户端产线", "比例两项各代表什么", "流出原因"))
+
+@pytest.mark.parametrize("query", ["HBW-PZ-LCM-SOP-003 IQC作业指导书B0", "HBW-PZ-LCM-SOP-003"])
+def test_named_sop_retrieved_during_attachment_task(app, query):
+    store, llm, feishu, rag = app
+    title = "HBW-PZ-LCM-SOP-003  IQC作业指导书B0.md"
+    store.apply_document_snapshot([PreparedDocument("iqc", title, "iqc", "checksum",
+        (Chunk("iqc", "iqc", title, "来料检验正文"),), space_id="quality", markdown="来料检验正文")])
+    send(app, event("private", "file"))
+    previous = AttachmentWorkspace(store).active("user-a", "chat-a")
+    send(app, event("lookup", text=query))
+    assert "来料检验正文" in feishu.replies[-1][1] and llm.calls == 0
+    assert rag.answer_named_document(query, RetrievalScope(frozenset({"other"}))) is None
+    assert AttachmentWorkspace(store).active("user-a", "chat-a")["revision"] == previous["revision"]

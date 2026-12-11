@@ -60,6 +60,11 @@ def _compact(text: str) -> str:
     return "".join(re.findall(r"[a-z0-9\u4e00-\u9fff]+", text))
 
 
+def exact_title_key(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).casefold().strip()
+    return re.sub(r"\s+", "", _EXTENSION_RE.sub("", value))
+
+
 def matching_documents(query: str, rows: list) -> list:
     target = _compact(query)
     if not target:

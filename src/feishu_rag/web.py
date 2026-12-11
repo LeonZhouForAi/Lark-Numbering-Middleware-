@@ -336,6 +336,9 @@ def handle_event(
             elif (question and len(question) <= getattr(rag, "question_max_chars", 2000)
                     and parse_report_request(question) is not None):
                 answer = rag.answer(question)
+            elif (valid_question and not attachment and isinstance(rag, RagService)
+                  and (named_document := rag.answer_named_document(question)) is not None):
+                answer = named_document
             elif quality is not None:
                 answer = rag.answer_quality_lookup(quality)
             elif question and len(question) <= getattr(rag, "question_max_chars", 2000) and is_knowledge_document_lookup(question):

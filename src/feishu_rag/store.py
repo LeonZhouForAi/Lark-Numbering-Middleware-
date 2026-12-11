@@ -26,7 +26,8 @@ from .models import (
     SearchResult,
     StructuredFact,
 )
-from .fulltext import CONVERTER_VERSION, matching_documents
+from .document_metadata import extract_document_metadata
+from .fulltext import CONVERTER_VERSION, exact_title_key, matching_documents
 
 
 _TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[a-z0-9_]+")
@@ -1002,23 +1003,38 @@ class IndexStore:
                 self.connection.execute("DELETE FROM quality_query_context WHERE context_key=?", (key,))
 
     def fulltext_candidates(
-        self, query: str, scope: RetrievalScope | None = None, *, originals=False,
+        self, query: str, scope: RetrievalScope | None = None, *, originals=False, exact_only=False,
     ) -> list[sqlite3.Row]:
         """Read current metadata and checksum-matching Markdown in one snapshot."""
         allowed = None if scope is None else scope.allowed_space_ids
         if allowed is not None and not allowed:
             return []
-        sql = (
+        select_text = (
             "SELECT d.source_id,d.title,d.document_code,d.document_version,d.checksum,m.markdown,"
             "m.conversion_warnings,m.converter_version FROM documents d "
             "LEFT JOIN document_markdown m ON m.source_id=d.source_id AND m.checksum=d.checksum "
-            "WHERE d.lifecycle_state='current'"
+
         )
-        sql += " AND d.parser_version " + ("=" if originals else "!=") + " 'wiki-original-v1'"
+        filters = "WHERE d.lifecycle_state='current' AND d.parser_version " + ("=" if originals else "!=") + " 'wiki-original-v1'"
         parameters = ()
         if allowed is not None:
             parameters = tuple(sorted(allowed))
-            sql += " AND d.space_id IN (" + ",".join("?" for _ in parameters) + ")"
+            filters += " AND d.space_id IN (" + ",".join("?" for _ in parameters) + ")"
+        sql = select_text + filters
+        if exact_only:
+            metadata_sql = "SELECT d.source_id,d.title,d.document_code FROM documents d " + filters
+            key = exact_title_key(query)
+            is_code = bool(re.fullmatch(r"HBW(?:-[A-Z0-9]+)+-\d{3}", key, re.I))
+            ids = []
+            for row in self.connection.execute(metadata_sql, parameters):
+                if key and (key == exact_title_key(row["title"]) or (is_code and key == (
+                    row["document_code"] or extract_document_metadata(row["title"]).document_code or ""
+                ).casefold())):
+                    ids.append(row["source_id"])
+            if not ids:
+                return []
+            sql += " AND d.source_id IN (" + ",".join("?" for _ in ids) + ") ORDER BY d.title,d.source_id"
+            return self.connection.execute(sql, (*parameters, *ids)).fetchall()
         sql += " ORDER BY d.title,d.source_id"
         return matching_documents(query, self.connection.execute(sql, parameters).fetchall())
 
