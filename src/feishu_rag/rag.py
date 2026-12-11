@@ -657,7 +657,9 @@ class RagService:
         revision = self.store.knowledge_revision()
         try:
             evidence = ()
-            if request.eight_d or not request.quality_format or request.needs_knowledge:
+            model_eight_d = request.eight_d and getattr(self.llm, "model", None) == "MiniMax-M4"
+            auto_reference = request.eight_d and (not model_eight_d or len(quality_part_numbers(records)) == 1)
+            if auto_reference or not request.quality_format or request.needs_knowledge:
                 try:
                     evidence = collect_report_evidence(self.store, request, scope, self.min_relevance)
                 except ReportSourceUnavailable:
@@ -685,7 +687,7 @@ class RagService:
                 document = render_quality_report(request, evidence, materials, self.llm, self._unsafe_report_text)
                 notice = "质量报告审核意见已生成，请按各项建议复核。" if request.review else "可编辑的质量报告初稿已生成，缺项已在对应段落备注，请责任工程师复核。"
             elif request.eight_d:
-                if getattr(self.llm, "model", None) == "MiniMax-M4":
+                if model_eight_d:
                     document = render_model_eight_d(request, evidence, materials, self.llm, self._unsafe_report_text)
                 else:
                     document = render_eight_d(request, evidence, materials)

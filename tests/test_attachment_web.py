@@ -854,8 +854,14 @@ def test_m4_writes_eight_d_sections_with_inline_gaps(app):
     app[1].model = "MiniMax-M4"
     response = {f"D{i}": {"body": f"{title}正文", "missing": f"{title}记录"} for i, title in enumerate(EIGHT_D_HEADINGS)}
     response["D2"]["body"] = "终检发现2件黑屏。"
+    app[0].apply_document_snapshot([PreparedDocument(
+        "irrelevant", "8D报告 可靠性试验", "test", "hash",
+        (Chunk("irrelevant", "irrelevant", "8D报告 可靠性试验", "8D报告 双85试验"),))])
     with patch.object(app[1], "complete_json", return_value=response) as model:
         send(app, event("generated", text="生成8D报告：终检发现2件黑屏"))
+        assert "参考文件节选（不能作为本案实绩）" not in json.loads(model.call_args.args[1])
+        assert "本次附件提取记录" not in json.loads(model.call_args.args[1])
+        assert "附录：资料依据与核对记录" not in report_text(report_doc(app[2]))
         assert model.call_count == 1 and model.call_args.kwargs["purpose"] == "eight_d_generation"
         assert "终检发现2件黑屏" in model.call_args.args[1]
         ps = [p.text for p in report_doc(app[2]).paragraphs]
@@ -863,3 +869,17 @@ def test_m4_writes_eight_d_sections_with_inline_gaps(app):
         del response["D4"]
         send(app, event("incomplete-draft", text="生成8D报告：终检发现2件黑屏"))
         assert len(app[2].files) == 1 and "章节不完整" in app[2].replies[-1][1]
+
+def test_m4_eight_d_keeps_requested_source_in_model_and_word(app):
+    from feishu_rag.report_document import EIGHT_D_HEADINGS
+    app[1].model = "MiniMax-M4"
+    title, body = "终检复核办法", "检验员核对样品标识。"
+    app[0].apply_document_snapshot([PreparedDocument(
+        "inspection", title, "test", "hash", (Chunk("insp", "inspection", title, body),),
+        markdown=body, document_version="A1")])
+    sections = {f"D{i}": {"body": heading, "missing": ""} for i, heading in enumerate(EIGHT_D_HEADINGS)}
+    with patch.object(app[1], "complete_json", return_value=sections) as model:
+        send(app, event("requested-source", text="根据《终检复核办法》生成8D报告：终检发现2件黑屏"))
+    assert body in json.loads(model.call_args.args[1])["参考文件节选（不能作为本案实绩）"]
+    text = report_text(report_doc(app[2]))
+    assert title in text and body in text and "版本 A1" in text
