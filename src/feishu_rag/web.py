@@ -204,6 +204,8 @@ def handle_event(
     rag: RagService,
     feishu: FeishuClient,
     verification_token: str,
+    *,
+    overloaded: bool = False,
 ) -> dict[str, str]:
     if payload.get("type") == "url_verification":
         if payload.get("token") != verification_token:
@@ -296,10 +298,14 @@ def handle_event(
     ppt_upload = False
     ppt_review = None
     try:
-        allowed = True
+        allowed = not overloaded
+        if overloaded:
+            status = "busy"
+            answer_text = "当前处理队列已满，这条请求未进入处理。请稍后重新发送。"
         trusted_control = (question in ATTACHMENT_CONTROLS and actor_id
                            and isinstance(chat_id, str) and chat_id.strip())
-        if (per_minute or per_day) and not trusted_control and not (attachment is not None and actor_id is None):
+        if (allowed and (per_minute or per_day) and not trusted_control
+                and not (attachment is not None and actor_id is None)):
             if actor_id is None:
                 raise ValueError("missing actor_id")
             claim_rate_limit = getattr(store, "claim_rate_limit", None)

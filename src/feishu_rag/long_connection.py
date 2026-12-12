@@ -6,11 +6,12 @@ import asyncio
 import http
 import json
 import logging
+import re
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from threading import BoundedSemaphore
 from typing import Any
+from weakref import WeakValueDictionary
 
 from lark_oapi.core.const import UTF_8
 from lark_oapi.core.json import JSON as LarkJSON
@@ -28,15 +29,19 @@ from lark_oapi.ws.enum import MessageType
 from lark_oapi.ws.model import Response
 from lark_oapi.ws.pb.pbbp2_pb2 import Frame
 
+from .attachment_tasks import ATTACHMENT_CONTROLS
 from .config import Settings
 from .faq import FaqService
 from .feishu_client import FeishuClient
 from .llm import DeepSeekClient
 from .logging_utils import configure_logging
-from .rag import RagService
+from .quality_learning import study_request
+from .quality_lookup import quality_lookup
+from .rag import RagService, is_knowledge_document_lookup
+from .report_document import parse_document_request
 from .retry import RetryPolicy
 from .store import IndexStore
-from .web import handle_event
+from .web import _actor_id, _message_text, handle_event
 
 
 logger = logging.getLogger(__name__)
@@ -46,6 +51,35 @@ ResourceFactory = Callable[[], tuple[IndexStore, RagService]]
 
 class MessageProcessingError(RuntimeError):
     """消息处理失败；异常文本不得包含员工问题或凭据。"""
+
+
+def _is_lookup(message: dict) -> bool:
+    text = _message_text(message)
+    if not text or len(text) > 180 or parse_document_request(text):
+        return False
+    study = study_request(text)
+    if study:
+        return study.day == 0
+    return bool(
+        text == "附件怎么用"
+        or text in ATTACHMENT_CONTROLS
+        or quality_lookup(text)
+        or is_knowledge_document_lookup(text)
+        or re.fullmatch(r"HBW(?:-[A-Z0-9]+)+-\d{3}(?:\s+[^，。；：？?\n]+)?", text, re.I)
+    )
+
+
+def _envelope(payload: bytes) -> dict:
+    # Only use the envelope to schedule work. The SDK still dispatches the original bytes.
+    try:
+        data = json.loads(payload)
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(data, dict) or data.get("schema") != "2.0":
+        return {}
+    if not isinstance(data.get("header"), dict) or not isinstance(data.get("event"), dict):
+        return {}
+    return data
 
 
 class AckAfterProcessingClient(LarkWsClient):
@@ -60,11 +94,90 @@ class AckAfterProcessingClient(LarkWsClient):
         *args: Any,
         worker_threads: int,
         max_pending_messages: int,
+        busy_handler: Callable[[dict], None] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._message_executor = ThreadPoolExecutor(max_workers=worker_threads)
-        self._pending_slots = BoundedSemaphore(max_pending_messages)
+        self._lookup_executor = ThreadPoolExecutor(max_workers=1)
+        self._capacity = max_pending_messages
+        self._worker_limit = max(1, worker_threads - 1)
+        self._regular_capacity = max_pending_messages - int(max_pending_messages > worker_threads)
+        self._actor_slots: WeakValueDictionary[str, asyncio.Semaphore] = WeakValueDictionary()
+        self._inflight: dict[object, asyncio.Task] = {}
+        self._busy_handler = busy_handler
+        self._notifying = False
+
+    async def _process(self, payload: bytes, actor: str | None, lane: str, envelope: dict) -> http.HTTPStatus:
+        queued_at = time.monotonic()
+
+        def handle():
+            wait_ms = int((time.monotonic() - queued_at) * 1000)
+            if wait_ms >= 1000:
+                logger.info("message_wait lane=%s wait_ms=%d", lane, wait_ms)
+            if lane == "busy":
+                self._busy_handler(envelope)
+            else:
+                self._event_handler._do_without_validation(payload)
+
+        loop = asyncio.get_running_loop()
+        try:
+            if lane != "regular":
+                await loop.run_in_executor(self._lookup_executor, handle)
+            elif actor:
+                # Await before submitting: one sender cannot fill every regular worker.
+                slots = self._actor_slots.setdefault(actor, asyncio.Semaphore(self._worker_limit))
+                async with slots:
+                    await loop.run_in_executor(self._message_executor, handle)
+            else:
+                await loop.run_in_executor(self._message_executor, handle)
+        except Exception as exc:
+            logger.warning("message_handler_failed lane=%s error_type=%s", lane, type(exc).__name__)
+            return http.HTTPStatus.INTERNAL_SERVER_ERROR
+        return http.HTTPStatus.OK
+
+    async def _dispatch(self, payload: bytes) -> http.HTTPStatus:
+        envelope = _envelope(payload)
+        event_type = envelope.get("header", {}).get("event_type")
+        # Only skip ancillary IM notifications. Malformed frames and message events still go through the SDK.
+        if (isinstance(event_type, str) and event_type.startswith("im.")
+                and not event_type.startswith("im.message.receive") and "message" not in envelope["event"]):
+            kind = "read" if event_type == "im.message.message_read_v1" else "other"
+            logger.info("notification_ignored kind=%s", kind)
+            return http.HTTPStatus.OK
+        event = envelope.get("event", {}) if event_type == "im.message.receive_v1" else {}
+        message = event.get("message")
+        if not isinstance(message, dict):
+            message = {}
+        mid = message.get("message_id")
+        key = mid if isinstance(mid, str) and mid else object()
+        if key in self._inflight:
+            logger.info("message_redelivery_joined")
+            return await asyncio.shield(self._inflight[key])
+
+        actor = _actor_id(event)
+        pending = len(self._inflight) - int(self._notifying)
+        # Share normal threads when idle. Under contention leave a lane for local lookups.
+        lane = "lookup" if pending >= self._worker_limit and _is_lookup(message) else "regular"
+        limit = self._capacity if lane == "lookup" else self._regular_capacity
+        if pending >= limit:
+            logger.warning("message_queue_full lane=%s pending=%d", lane, pending)
+            if not self._busy_handler or self._notifying or not actor or not isinstance(key, str):
+                return http.HTTPStatus.SERVICE_UNAVAILABLE
+            lane = "busy"
+            self._notifying = True
+
+        # The event loop owns this map. A cancelled ACK waiter must not free a live job's slot.
+        task = asyncio.create_task(self._process(payload, actor, lane, envelope))
+        self._inflight[key] = task
+
+        def finished(_):
+            self._inflight.pop(key, None)
+            if lane == "busy":
+                self._notifying = False
+
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
 
     async def _handle_data_frame(self, frame: Frame) -> None:
         headers = frame.headers
@@ -85,25 +198,7 @@ class AckAfterProcessingClient(LarkWsClient):
                 return
 
         started_at = int(round(time.time() * 1000))
-        response = Response(code=http.HTTPStatus.OK)
-        if not self._pending_slots.acquire(blocking=False):
-            logger.warning("message_queue_full")
-            response = Response(code=http.HTTPStatus.SERVICE_UNAVAILABLE)
-        else:
-            try:
-                loop = asyncio.get_running_loop()
-                await loop.run_in_executor(
-                    self._message_executor,
-                    self._event_handler._do_without_validation,
-                    payload,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "message_handler_failed error_type=%s", type(exc).__name__
-                )
-                response = Response(code=http.HTTPStatus.INTERNAL_SERVER_ERROR)
-            finally:
-                self._pending_slots.release()
+        response = Response(code=await self._dispatch(payload))
 
         completed_at = int(round(time.time() * 1000))
         biz_runtime = headers.add()
@@ -118,6 +213,7 @@ class AckAfterProcessingClient(LarkWsClient):
     def shutdown(self) -> None:
         """等待所有已接收事件结束并关闭适配器线程池。"""
         self._message_executor.shutdown(wait=True, cancel_futures=False)
+        self._lookup_executor.shutdown(wait=True, cancel_futures=False)
 
 
 def handle_message_event(event: Mapping[str, Any], rag: RagService, feishu: FeishuClient) -> dict[str, str]:
@@ -233,6 +329,15 @@ def run() -> None:
             raise MessageProcessingError("message processing failed") from None
         _handle_marshaled_message(raw_message, resource_factory, feishu)
 
+    def notify_busy(envelope: dict) -> None:
+        store, rag = resource_factory()
+        try:
+            result = handle_event(envelope, rag, feishu, verification_token="", overloaded=True)
+            if result.get("status") == "in_progress":
+                raise MessageProcessingError("message still in progress")
+        finally:
+            store.close()
+
     event_handler = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(on_message).build()
     client = AckAfterProcessingClient(
         settings.feishu_app_id,
@@ -240,6 +345,7 @@ def run() -> None:
         event_handler=event_handler,
         worker_threads=settings.rag_worker_threads,
         max_pending_messages=settings.rag_max_pending_messages,
+        busy_handler=notify_busy,
     )
     try:
         client.start()

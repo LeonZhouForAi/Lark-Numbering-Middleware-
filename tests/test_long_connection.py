@@ -7,7 +7,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from lark_oapi.ws.const import (
@@ -114,6 +114,7 @@ def _ack_client(
     *,
     worker_threads: int = 1,
     max_pending_messages: int = 1,
+    busy_handler=None,
 ) -> long_connection.AckAfterProcessingClient:
     """Create the adapter without initializing the SDK's process-global loop."""
     with patch.object(long_connection.LarkWsClient, "__init__", return_value=None):
@@ -123,6 +124,7 @@ def _ack_client(
             event_handler=handler,
             worker_threads=worker_threads,
             max_pending_messages=max_pending_messages,
+            busy_handler=busy_handler,
         )
     client._event_handler = handler
     return client
@@ -481,6 +483,7 @@ def test_run_configures_and_shuts_down_ack_adapter() -> None:
         event_handler=handler,
         worker_threads=7,
         max_pending_messages=9,
+        busy_handler=ANY,
     )
     client.start.assert_called_once_with()
     client.shutdown.assert_called_once_with()
@@ -510,3 +513,177 @@ def test_long_connection_resource_factory_injects_configured_faq_service() -> No
     assert result_store is store
     faq_type.assert_called_once_with(store, False, 7, 30, 0.9, 0.7)
     assert rag_type.call_args.kwargs["faq_service"] is faq_type.return_value
+
+
+def _received(message_id, actor, text):
+    raw = _raw_event(message_id)
+    raw["schema"] = "2.0"
+    raw["header"] = {"event_type": "im.message.receive_v1"}
+    raw["event"]["sender"]["sender_id"] = {"open_id": actor}
+    raw["event"]["message"].update(chat_id="chat-" + actor, content=json.dumps({"text": text}))
+    return _event_frame(json.dumps(raw).encode())
+
+
+@pytest.mark.asyncio
+async def test_report_burst_leaves_room_for_other_users_and_lookup():
+    block = threading.Event()
+    calls = []
+    started = {mid: threading.Event() for mid in ("slow0", "slow3")}
+
+    class Handler:
+        def _do_without_validation(self, payload):
+            mid = json.loads(payload)["event"]["message"]["message_id"]
+            calls.append(mid)
+            if mid in started:
+                started[mid].set()
+            if mid.startswith("slow"):
+                assert block.wait(5)
+
+    client = _ack_client(Handler(), worker_threads=2, max_pending_messages=8)
+    client._write_message = AsyncMock()
+    slow = []
+    try:
+        for i in range(3):
+            frame = _received(f"slow{i}", "one", "生成8D报告：终检黑屏")
+            slow.append(asyncio.create_task(client._handle_data_frame(frame)))
+        assert await asyncio.to_thread(started["slow0"].wait, 2)
+        await asyncio.wait_for(client._handle_data_frame(_received("other", "two", "一个普通问答")), 1)
+        assert calls == ["slow0", "other"]
+        slow.append(asyncio.create_task(client._handle_data_frame(_received("slow3", "two", "生成8D报告：黑屏"))))
+        assert await asyncio.to_thread(started["slow3"].wait, 2)
+        for text in ("今日学习", "HBW-PZ-LCM-SOP-003 IQC作业指导书B0", "140025控制计划"):
+            await asyncio.wait_for(client._handle_data_frame(_received(text, "three", text)), 1)
+            assert text in calls
+    finally:
+        block.set()
+        await asyncio.gather(*slow)
+        client.shutdown()
+    assert sorted(c for c in calls if c.startswith("slow")) == ["slow0", "slow1", "slow2", "slow3"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_redelivery_joins_running_message_even_at_capacity(fail):
+    release = threading.Event()
+    calls = []
+
+    class Handler:
+        def _do_without_validation(self, payload):
+            calls.append(1)
+            assert release.wait(4)
+            if fail:
+                raise RuntimeError("private-data")
+
+    client = _ack_client(Handler())
+    client._write_message = AsyncMock()
+    tasks = [asyncio.create_task(client._handle_data_frame(_received("same", "one", "文本"))) for _ in range(2)]
+    try:
+        await asyncio.sleep(0.05)
+        assert client._write_message.await_count == 0
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
+        client.shutdown()
+    assert calls == [1]
+    assert [_ack_code(x.args[0])[0] for x in client._write_message.await_args_list] == [500 if fail else 200] * 2
+
+
+@pytest.mark.asyncio
+async def test_unsubscribed_notification_does_not_use_worker():
+    handler = MagicMock()
+    client = _ack_client(handler)
+    client._write_message = AsyncMock()
+    try:
+        payload = {"schema": "2.0", "header": {"event_type": "im.message.message_read_v1"}, "event": {}}
+        await client._handle_data_frame(_event_frame(json.dumps(payload).encode()))
+        handler._do_without_validation.assert_not_called()
+        assert _ack_code(client._write_message.await_args.args[0])[0] == 200
+    finally:
+        client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_saturation_notifies_once_without_running_model_or_spending_quota(tmp_path):
+    from feishu_rag.rag import RagService
+    from feishu_rag.store import IndexStore
+
+    started, release = threading.Event(), threading.Event()
+    path = tmp_path / "busy.sqlite3"
+    replies = MagicMock()
+    model = MagicMock()
+
+    def busy(payload):
+        store = IndexStore(path)
+        try:
+            long_connection.handle_event(payload, RagService(store, model), replies, "", overloaded=True)
+        finally:
+            store.close()
+
+    client = _ack_client(BlockingEventHandler(started, release), busy_handler=busy)
+    client._write_message = AsyncMock()
+    first = asyncio.create_task(client._handle_data_frame(_received("first", "one", "生成8D报告：黑屏")))
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        for _ in range(2):
+            await client._handle_data_frame(_received("second", "two", "生成8D报告：黑屏"))
+        replies.reply_text.assert_called_once_with("second", ANY)
+        assert "队列已满" in replies.reply_text.call_args.args[1]
+        assert not model.mock_calls
+        store = IndexStore(path)
+        try:
+            assert store.claim_message_state("second") == "completed"
+            assert store.claim_rate_limit("two", 1, 1)
+        finally:
+            store.close()
+    finally:
+        release.set()
+        await first
+        client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_does_not_release_live_job():
+    started, release = threading.Event(), threading.Event()
+    client = _ack_client(BlockingEventHandler(started, release))
+    client._write_message = AsyncMock()
+    task = asyncio.create_task(client._handle_data_frame(_received("old", "one", "生成报告")))
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await client._handle_data_frame(_received("new", "two", "生成报告"))
+        assert _ack_code(client._write_message.await_args.args[0])[0] == 503
+    finally:
+        release.set()
+        await client._handle_data_frame(_received("old", "one", "生成报告"))
+        client.shutdown()
+    assert _ack_code(client._write_message.await_args.args[0])[0] == 200
+
+@pytest.mark.asyncio
+async def test_last_slot_accepts_lookup_while_other_messages_are_saturated():
+    started, release = threading.Event(), threading.Event()
+    seen = []
+
+    class Handler:
+        def _do_without_validation(self, payload):
+            mid = json.loads(payload)["event"]["message"]["message_id"]
+            seen.append(mid)
+            if mid == "long":
+                started.set()
+                assert release.wait(5)
+
+    client = _ack_client(Handler(), worker_threads=1, max_pending_messages=2)
+    client._write_message = AsyncMock()
+    task = asyncio.create_task(client._handle_data_frame(_received("long", "one", "生成8D报告：黑屏")))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        await client._handle_data_frame(_received("overflow", "two", "生成8D报告：有异响"))
+        assert _ack_code(client._write_message.await_args.args[0])[0] == 503
+        await asyncio.wait_for(client._handle_data_frame(_received("lookup", "three", "140025")), 1)
+        assert seen == ["long", "lookup"]
+        assert _ack_code(client._write_message.await_args.args[0])[0] == 200
+    finally:
+        release.set()
+        await task
+        client.shutdown()
