@@ -16,7 +16,7 @@ from .fulltext import (
     markdown_section, markdown_toc, parse_fulltext_request,
 )
 from .models import RetrievalScope, SearchResult
-from .quality_lookup import control_values, incoming_lookup, incoming_materials, instruction_sections, quality_lookup, sampling_conflicts
+from .quality_lookup import control_values, incoming_lookup, incoming_materials, instruction_sections, quality_lookup, sampling_context
 from .llm import DeepSeekError
 from .report_draft import REPORT_HELP, REPORT_NEEDS_FACTS, parse_report_request, references_attachment
 from .report_document import (
@@ -763,12 +763,9 @@ class RagService:
             "包装问题同时查看进料包装与文末包装注意事项。短引不跨行、不改变原文标点。优先选关键判定句中的片段。"
             "如同一项目不同条款的抽样或判定冲突，列明差异并标待确认。不要在回答中列来源或使用数字加点号编号。"
         )
-        warnings = sampling_conflicts(source, field)
-        model_source = source
+        warnings, model_source = sampling_context(source, field)
         if warnings:
-            rules += "抽样值存在冲突，由系统单独展示，请跳过AQL数值，回答其他判定要求。"
-            model_source = {page: re.sub(r"AQL\s*[=/]\s*\d+(?:\.\d+)?", "AQL待核对", body)
-                            for page, body in source.items()}
+            rules += "下列项目的抽样差异由系统另列，禁止代选，不引用提示本身。其他等级按原文正常回答。" + " ".join(warnings)
         data = {"物料": material, "检验项目": field or "来料检验概览", "规范正文": model_source}
         notice = f"【待确认】{title.removesuffix('.md')} 中未核实该项依据。可回复“原文”核对。"
         fallback = RagAnswer("\n".join([*warnings, notice]), [], "insufficient", knowledge_revision=revision)

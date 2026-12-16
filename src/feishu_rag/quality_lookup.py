@@ -34,23 +34,26 @@ def incoming_materials(title):
     return {v for v in re.split(r"[&、/]", stem) if v}
 
 
-def sampling_conflicts(source, field):
-    """Flag conflicting general and item-specific AQL values without choosing a rule."""
+def sampling_context(source, field):
+    """Keep general AQLs visible. Withhold only conflicting item values from the generated summary."""
     general = {}
     for page, body in source.items():
         for grade, value in re.findall(r"缺陷\s*[（(](MA|MI)[）)]\s*[:：]\s*AQL\s*=\s*(\d+(?:\.\d+)?)", body):
             general[grade] = (page, value)
     warnings = []
+    model_source = source.copy()
     for page, body in source.items():
-        rows = re.findall(r"(?m)^\d+[ \t]*([\u3400-\u9fff]{1,12})\s+(MA|MI)\s+AQL\s*/\s*(\d+(?:\.\d+)?)", body)
-        for item, grade, value in rows:
+        rows = re.finditer(r"(?m)^\d+[ \t]*([\u3400-\u9fff]{1,12})\s+(MA|MI)\s+AQL\s*/\s*(\d+(?:\.\d+)?)", body)
+        for row in rows:
+            item, grade, value = row.groups()
             if grade not in general or field not in ("", item, "抽样", "AQL", "允收", "检验标准", "检验项目"):
                 continue
             ref, base = general[grade]
             if float(value) != float(base):
                 warnings.append(f"【待确认】{item}抽样：{ref}通用{grade}条款为AQL {base}，"
                                 f"{page}{item}行标为{grade}、AQL {value}。适用值请文控核对。")
-    return warnings
+                model_source[page] = model_source[page].replace(row[0], row[0].split("AQL")[0].rstrip())
+    return warnings, model_source
 
 
 def incoming_lookup(question, previous, titles):

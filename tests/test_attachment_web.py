@@ -1004,10 +1004,13 @@ def test_short_explicit_attachment_eight_d_still_delivers_word(app):
 
 
 def test_general_and_item_sampling_values_are_not_silently_merged():
-    from feishu_rag.quality_lookup import sampling_conflicts
+    from feishu_rag.quality_lookup import sampling_context
     source = {"第4页": "5.4.3 严重缺陷(MA)：AQL=0.25；\n1包装 MA\nAQL/\n0.65"}
     for field in ("", "包装", "抽样"):
-        warning, = sampling_conflicts(source, field)
+        warnings, model_source = sampling_context(source, field)
+        warning, = warnings
+        assert "0.25" in model_source["第4页"] and "0.65" not in model_source["第4页"]
+        assert "0.65" in source["第4页"]
         assert "待确认" in warning and "0.25" in warning and "0.65" in warning
-    assert not sampling_conflicts(source, "厚度")
-    assert not sampling_conflicts({"正文": source["第4页"].replace("0.65", "0.25")}, "包装")
+    assert sampling_context(source, "厚度") == ([], source)
+    assert not sampling_context({"正文": source["第4页"].replace("0.65", "0.25")}, "包装")[0]
