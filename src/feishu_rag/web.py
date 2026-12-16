@@ -48,7 +48,7 @@ ATTACHMENT_HELP = (
 
 
 def _fulltext_is_current(answer: Any, store: Any, workspace=None, actor=None, chat=None) -> bool:
-    if getattr(answer, "docx", None) is not None:
+    if getattr(answer, "docx", None) is not None or getattr(answer, "pptx", None) is not None:
         revision = getattr(answer, "knowledge_revision", None)
         report_task = getattr(answer, "report_task_id", "")
         return bool(type(revision) is int and store is not None and store.knowledge_revision() == revision
@@ -395,11 +395,16 @@ def handle_event(
                 answer_text += "\n辅助图上传未获飞书确认。"
         markdown = getattr(answer, "markdown", None)
         docx = getattr(answer, "docx", None)
-        if docx is not None and _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
+        pptx = getattr(answer, "pptx", None)
+        report_file = docx is not None or pptx is not None
+        if report_file and _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
             try:
-                file_key = feishu.upload_docx(answer.filename, docx)
+                if pptx is not None:
+                    file_key = feishu.upload_pptx(answer.filename, pptx)
+                else:
+                    file_key = feishu.upload_docx(answer.filename, docx)
             except FeishuAPIError:
-                answer_text = "Word 报告生成成功，但飞书未确认附件上传，本次未完成交付。请稍后重试。"
+                answer_text = ("PPT" if pptx is not None else "Word") + " 报告生成成功，但飞书未确认附件上传，本次未完成交付。请稍后重试。"
         elif markdown is not None:
             file_key = feishu.upload_markdown(getattr(answer, "filename", "document.md"), markdown)
         if not _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
@@ -415,7 +420,7 @@ def handle_event(
     try:
         if not _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
             file_key, image_key, answer_text = None, None, UPDATING_ANSWER
-        if file_key is not None and docx is not None and answer.report_task_id:
+        if file_key is not None and report_file and answer.report_task_id:
             updated = workspace.finish_word_report(actor_id, chat_id, answer.report_task_id, answer.report_task_revision)
             if updated is None or not _fulltext_is_current(
                 replace(answer, report_task_revision=updated), store, workspace, actor_id, chat_id,

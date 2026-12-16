@@ -17,7 +17,7 @@ from .fulltext import (
 )
 from .models import RetrievalScope, SearchResult
 from .quality_lookup import (
-    control_values, incoming_lookup, incoming_materials, inspection_limits, instruction_sections,
+    control_values, five_why_summary, incoming_lookup, incoming_materials, inspection_limits, instruction_sections,
     material_pages, quality_lookup, sampling_context,
 )
 from .llm import DeepSeekError
@@ -77,7 +77,7 @@ CAPABILITY_GUIDE = (
     "我会依据已收录资料回答，资料不足会说明，条件不清楚会请你补充。\n\n"
     "也可以先上传附件，再让我结合已有经验整理分析或资料草稿；附件仅用于你的本次任务，不自动入库。"
     "发送“附件怎么用”可查看格式、限制和清空方法。DWG暂不处理。\n"
-    "如果要写8D报告，在一条消息写入异常情况并加上“生成8D报告”，即可收到完整的 Word 草稿。也可生成 RCA 或 FA 报告；发送“审核8D报告：报告原文”可获取逐项审核意见。"
+    "如果要写8D报告，在一条消息写入异常情况并加上“生成8D报告”，即可收到完整的 Word 草稿。要做汇报可发送“生成8D报告PPT：终检发现2件黑屏”。也可生成 RCA 或 FA 报告；发送“审核8D报告：报告原文”可获取逐项审核意见。"
 )
 _CAPABILITY_QUERY_RE = re.compile(
     r"(?:请问|请|你好)?(?:你(?:都)?(?:能|可以|会)(?:做(?:些)?什么|干什么|干啥|帮我做什么)"
@@ -191,6 +191,7 @@ class RagAnswer:
     knowledge_revision: int | None = None
     document_scope: RetrievalScope | None = None
     docx: bytes | None = None
+    pptx: bytes | None = None
     report_task_id: str = ""
     report_task_revision: int | None = None
     lesson_image: bytes | None = None
@@ -362,6 +363,10 @@ class RagService:
             for character in answer.replace("\r\n", "\n").replace("\r", "\n")
             if character == "\n" or unicodedata.category(character) not in {"Cc", "Cf"}
         )
+        # Convert Chinese list markers before URL checks. Leave addresses, decimals and links intact.
+        marker = r"(?m)^([ \t]*)([1-9]\d?)\.(?=[\u3400-\u9fff]{2,}(?:[，。；、！\s]|$))"
+        if [n for _, n in re.findall(marker, answer)[:2]] == ["1", "2"]:
+            answer = re.sub(marker, r"\1\2、", answer)
         headings = filter(None, (_SOURCE_HEADING_RE.search(answer), _SOURCE_LABEL_RE.search(answer)))
         first_heading = min(headings, key=lambda match: match.start(), default=None)
         if first_heading:
@@ -645,6 +650,8 @@ class RagService:
 
     def answer_document(self, request: ReportRequest, scope: RetrievalScope | None = None,
                         task: dict | None = None) -> RagAnswer:
+        if request.pptx and not (request.records or request.attachment):
+            return RagAnswer("请附上已知现象，例如“生成8D报告PPT：终检发现2件黑屏”，或上传后发送“根据附件生成8D报告PPT”。", [], "ambiguous")
         if request.attachment and (not task or not task["materials"]):
             return RagAnswer("未生成完整报告：请先在当前聊天上传材料，等助手确认接收后再要求生成报告。", [], "ambiguous")
         records = report_plain(request.records)
@@ -661,7 +668,9 @@ class RagService:
         revision = self.store.knowledge_revision()
         try:
             evidence = ()
-            model_eight_d = request.eight_d and getattr(self.llm, "model", None) == "MiniMax-M4"
+            model = getattr(self.llm, "model", "")
+            brief = request.pptx or (request.eight_d and model in {"deepseek-v4-flash", "deepseek-flash"})
+            model_eight_d = request.eight_d and (brief or model == "MiniMax-M4")
             auto_reference = request.eight_d and (not model_eight_d or len(quality_part_numbers(records)) == 1)
             if auto_reference or not request.quality_format or request.needs_knowledge:
                 try:
@@ -685,7 +694,12 @@ class RagService:
             if not request.eight_d and not evidence and not materials and not records:
                 raise ReportIncomplete("缺少明确报告主题或相关材料，请补充主题、用途或资料")
             request = replace(request, records=records)
-            if request.quality_format and not request.eight_d:
+            if brief:
+                from .report_slides import render_quality_brief
+                document = render_quality_brief(request, evidence, materials, self.llm, self._unsafe_report_text)
+                format_name = "PowerPoint" if request.pptx else "Word"
+                notice = f"已生成可编辑的 {format_name} 初稿。请核对已知记录、建议验证方法和待补证据后再签发。"
+            elif request.quality_format and not request.eight_d:
                 if len(records) + sum(map(len, materials)) > 60000:
                     raise ReportIncomplete("材料超出单份报告的处理范围，请按主题拆分")
                 document = render_quality_report(request, evidence, materials, self.llm, self._unsafe_report_text)
@@ -705,7 +719,7 @@ class RagService:
                 document = render_knowledge_report(request, evidence, self.llm, self._unsafe_report_text)
                 notice = "完整 Word 报告草稿已生成为附件。内容与依据请人工核对；未确认的资料和数据见文末待补充事项。"
             if len(document) > ATTACHMENT_MAX_BYTES:
-                raise ReportIncomplete("Word 文件超过单次附件上限，请缩小范围")
+                raise ReportIncomplete("报告超过单次附件上限，请缩小范围")
         except ReportIncomplete as exc:
             return RagAnswer("未生成完整报告：" + str(exc) + "。", [], "insufficient")
         except DeepSeekError:
@@ -713,7 +727,9 @@ class RagService:
         if self.store.knowledge_revision() != revision:
             return RagAnswer(UPDATING_ANSWER, [], "insufficient")
         name = re.sub(r'[\x00-\x1f/\\:*?"<>|]', "_", report_plain(request.title)).strip(" .")[:80]
-        return RagAnswer(notice, [], filename=(name or "报告") + "（草稿）.docx", knowledge_revision=revision, docx=document,
+        suffix = ".pptx" if request.pptx else ".docx"
+        return RagAnswer(notice, [], filename=(name or "报告") + "（草稿）" + suffix, knowledge_revision=revision,
+                         docx=None if request.pptx else document, pptx=document if request.pptx else None,
                          report_task_id=task["id"] if request.attachment and task else "",
                          report_task_revision=task["revision"] if request.attachment and task else None)
 
@@ -868,6 +884,22 @@ class RagService:
                 f"**{label}**\n" + ("\n".join(f"- {v}" for v in values) if values else "本页未提取到可核实内容。")
                 for label, values in sections.items()
             )
+
+        if kind == "five_why":
+            title, md = unique_source("5Why问题分析方法")
+            if not title or not md:
+                return text_if_current("未找到唯一可用的 5Why 方法文件，请核对文件名或版本。", "missing")
+            if detail in {"全文", "原文"}:
+                return self._answer_fulltext(FulltextRequest(title), scope, show_version=True)
+            summary = five_why_summary(md, detail)
+            if not summary:
+                return text_if_current("未定位到完整的 5Why 流程表，请回复“原文”核对。", "missing")
+            version = re.search(r"版本[：:]\s*(V?\d+(?:\.\d+)*)", md[:600], re.I)
+            label = title.removesuffix(".md") + "｜" + (version[1] if version else "版本待确认")
+            text = f"5Why 分析方法\n\n{summary}\n\n依据：{label}，第 2 节。"
+            if self._unsafe_report_text(text):
+                return text_if_current(UNSAFE_ANSWER, "insufficient")
+            return text_if_current(text)
 
         if kind in {"drawing", "control", "check_sheet"}:
             topic = {"drawing": "图纸", "control": "控制计划", "check_sheet": detail}[kind]

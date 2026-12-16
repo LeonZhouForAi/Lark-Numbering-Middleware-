@@ -253,6 +253,15 @@ class FeishuClient:
         return self._upload_im_file(filename, body, "document.docx",
                                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 
+    def upload_pptx(self, filename: str, body: bytes) -> str:
+        if (not filename.endswith(".pptx") or len(filename) > 180 or filename.startswith(".")
+                or re.search(r'[\x00-\x1f/\\:*?"<>|]', filename)):
+            raise ValueError("无效 PPT 文件名")
+        if not isinstance(body, bytes) or not body.startswith(b"PK\x03\x04") or len(body) > 30 * 1024 * 1024:
+            raise ValueError("PPT 文件无效或超过附件上限")
+        return self._upload_im_file(filename, body, "report.pptx",
+                                    "application/vnd.openxmlformats-officedocument.presentationml.presentation")
+
     def _upload_im_file(self, filename: str, body: bytes, part_name: str, mime_type: str) -> str:
         token = self.tenant_access_token()
         boundary = "hbw-" + uuid.uuid4().hex

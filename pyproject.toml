@@ -28,3 +28,6 @@ test = ["pytest>=8,<9", "pytest-asyncio>=0.24,<1", "httpx>=0.27,<1"]
 pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.setuptools.package-data]
+feishu_rag = ["report_skills/*/SKILL.md", "report_skills/*/LICENSE"]

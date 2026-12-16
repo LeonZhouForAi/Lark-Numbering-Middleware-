@@ -137,6 +137,11 @@ def quality_lookup(question, previous=()):
     file_request = re.fullmatch(r"(.{3,90}?)调出附件", q)
     if file_request and "CHECK" in file_request[1] and "SHEET" in file_request[1]:
         return "", "check_sheet", file_request[1]
+    if re.fullmatch(r"(?:请问|介绍一下|什么是)?(?:5WHY|五个为什么|五问法)(?:问题)?(?:分析)?"
+                    r"(?:法|方法|步骤|流程)?(?:有哪些|是什么|怎么做|怎么用|有哪些步骤|介绍一下)?", q):
+        return "", "five_why", ""
+    if previous and previous[1] == "five_why" and q in {"原文", "全文", "标准流程", "基本原则"}:
+        return "", "five_why", q
     parts = quality_part_numbers(question)
     if len(parts) > 1:
         return None
@@ -247,3 +252,23 @@ def instruction_sections(markdown, sheet_name):
                     clauses = re.sub(r"(?m)^([789]\.\d+)\.?[ \t]*(?=[\u4e00-\u9fff])", r"第\1条 ", text.strip())
                     sections[label].append(clauses)
     return {label: list(dict.fromkeys(values)) for label, values in sections.items()}
+
+
+def five_why_summary(markdown, detail):
+    """Extract the approved method and its ordered table directly from the current document."""
+    principles = re.search(r"(?ms)^##\s*2\.1\s*基本原则\s*\n(.*?)(?=^#|\Z)", markdown)
+    process = re.search(r"(?ms)^##\s*2\.2\s*标准流程\s*\n(.*?)(?=^#|\Z)", markdown)
+    if not principles or not process:
+        return ""
+    points = [line.lstrip("*- ").strip() for line in principles[1].splitlines()
+              if line.startswith(("* ", "- "))]
+    rows = [_table_cells(line) for line in process[1].splitlines()]
+    steps = [r for r in rows if len(r) >= 3 and r[0].isdigit()]
+    if not points or [r[0] for r in steps] != [str(i) for i in range(1, 11)]:
+        return ""
+    parts = []
+    if detail != "标准流程":
+        parts.append("基本原则\n" + "\n".join("• " + item for item in points))
+    if detail != "基本原则":
+        parts.append("分析流程\n" + "\n".join(f"{n}、{topic}｜{output}" for n, topic, output, *_ in steps))
+    return "\n\n".join(parts)

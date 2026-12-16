@@ -4,8 +4,9 @@ from unittest.mock import patch
 
 import pytest
 from docx import Document
+from pptx import Presentation
 
-from feishu_rag.attachment_parse import ParsedAttachment
+from feishu_rag.attachment_parse import ParsedAttachment, parse_inline
 from feishu_rag.attachment_tasks import AttachmentWorkspace
 from feishu_rag.models import Chunk, RetrievalScope
 from feishu_rag.rag import RagAnswer, RagService
@@ -1044,3 +1045,107 @@ def test_unmatched_quote_still_allows_verified_rows_only(app):
     answer = app[2].replies[-1][1]
     assert "错误回答" not in answer and "部分检验条款" in answer
     assert "焊盘漏镀≥焊盘面积的1/5" in answer and "第4页" in answer
+
+
+def test_five_why_current_document_and_scoped_followups(app):
+    title = "5Why问题分析方法.md"
+    md = ("版本：V1.0\n## 2.1 基本原则\n* 核对实物\n## 2.2 标准流程\n"
+          + "\n".join(f"| {i} | 步骤{i} | 交付物{i} |" for i in range(1, 11)))
+    app[0].apply_document_snapshot([
+        PreparedDocument("why", title, "why", "why", (Chunk("why", "why", title, md),), markdown=md)
+    ])
+    q = "5Why问题分析方法有哪些"
+    send(app, event("ask", text=q))
+    first = app[2].replies[-1][1]
+    assert all(t in first for t in ("核对实物", "10、步骤10", "V1.0"))
+    send(app, event("more", text="标准流程"))
+    assert "交付物10" in app[2].replies[-1][1] and "核对实物" not in app[2].replies[-1][1]
+    assert not app[1].calls
+    restricted = RetrievalScope(allowed_space_ids=frozenset({"other"}))
+    assert app[3].answer(q, restricted).status == "missing"
+
+
+def test_chinese_lists_preserve_link_protection():
+    from feishu_rag.rag import UNSAFE_ANSWER
+
+    sample = "1.准确定义问题\n2.确认失效模式"
+    assert RagService._clean_answer(sample) == "1、准确定义问题\n2、确认失效模式"
+    for suffix in ("https://example.com", "示例.公司", "1.测试/abc", "example.com"):
+        assert RagService._clean_answer(sample + "\n" + suffix) == UNSAFE_ANSWER
+
+
+def _brief(kind="8D", quote="终检发现2件黑屏"):
+    from feishu_rag.report_slides import _sections
+
+    items = {code: {"fact": "", "action": "同条件复测", "proof": "核对复测结果"}
+             for _, fields in _sections(kind) for code, _ in fields}
+    items["D2" if kind == "8D" else "issue"].update(fact=quote, action="补送检总数和逐件编号", proof="送检总数及逐件编号")
+    return {"subject": "终检黑屏调查", "lead": quote, "items": items}
+
+
+@pytest.mark.parametrize(("label", "kind", "pages"), [
+    ("8D报告PPT", "8D", 5), ("PPT版RCA报告", "RCA", 4), ("FA报告，PPT格式", "FA", 4),
+])
+def test_editable_ppt_delivered_and_can_be_read_back(app, label, kind, pages):
+    client = app[2]
+    with patch.object(app[1], "complete_json", return_value=_brief(kind)) as model, \
+            patch.object(client, "upload_pptx", create=True, side_effect=client.upload_docx) as upload:
+        send(app, event("slides", text=f"生成{label}：终检发现2件黑屏。A01复测恢复，A02仍黑屏。"))
+    assert model.call_args.kwargs["purpose"] == "quality_slides"
+    assert "并列" in model.call_args.args[0] and "封面突出" in model.call_args.args[0]
+    upload.assert_called_once()
+    name, body = client.files[0]
+    assert name.endswith(".pptx") and kind in name and ("slides", "file-output") in client.replies
+    slides = Presentation(BytesIO(body)).slides
+    assert len(slides) == pages and any(shape.has_table for shape in slides[1].shapes)
+    text = parse_inline(name, body).text
+    if kind == "8D":
+        assert "单凭全检结果不能确认问题已消除" in text
+        assert "只补缺项" in text and "补送检总数和逐件编号" not in text
+    assert all(t in text for t in ("A01复测恢复，A02仍黑屏", "送检总数及逐件编号", "同条件复测"))
+
+
+@pytest.mark.parametrize("error", ["missing", "quote", "quantity", "unsafe"])
+def test_invalid_ppt_not_sent(app, error):
+    response = _brief()
+    if error == "missing":
+        del response["items"]["D2"]
+    if error == "quote":
+        response["items"]["D4a"]["fact"] = "已确认连接器松动"
+    if error == "quantity":
+        response["items"]["D6"]["proof"] = "验证100件"
+    if error == "unsafe":
+        response["items"]["D2"]["action"] = "访问https://example.com"
+    with patch.object(app[1], "complete_json", return_value=response):
+        send(app, event("invalid", text="终检发现2件黑屏，生成8D报告PPT"))
+    assert not app[2].files and "未生成" in app[2].replies[-1][1]
+
+
+def test_deepseek_word_preserves_records_and_ignores_extra_sections(app):
+    app[1].model = "deepseek-v4-flash"
+    response = _brief()
+    response["items"]["extra"] = {"fact": "额外推测"}
+    with patch.object(app[1], "complete_json", return_value=response) as model:
+        send(app, event("word", text="生成8D报告：终检发现2件黑屏，复测一件恢复"))
+    assert model.call_args.kwargs["purpose"] == "eight_d_generation"
+    name, body = app[2].files[0]
+    text = parse_inline(name, body).text
+    assert name.endswith(".docx") and "复测一件恢复" in text and "额外推测" not in text
+
+
+def test_ppt_from_attachment_fenced_at_delivery(app):
+    send(app, event("file", "file"))
+    client = app[2]
+    client.on_upload = lambda: send(app, event("clear", text="清空附件"))
+    with patch.object(app[1], "complete_json", return_value=_brief(quote="附件记录了待复测异常")), \
+            patch.object(client, "upload_pptx", create=True, side_effect=client.upload_docx) as upload:
+        send(app, event("ppt", text="根据附件生成8D报告PPT"))
+    upload.assert_called_once()
+    assert ("ppt", "file-output") not in client.replies
+
+
+@pytest.mark.parametrize("text", ["不要生成8D报告PPT", "能不能生成PPT报告？", "查找8D报告PPT", "客户要求，生成8D报告PPT"])
+def test_ppt_generation_requires_direct_instruction(text):
+    from feishu_rag.report_document import parse_document_request
+
+    assert parse_document_request(text) is None

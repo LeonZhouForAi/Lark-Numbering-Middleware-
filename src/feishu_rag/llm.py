@@ -165,7 +165,7 @@ class DeepSeekClient:
             choice = data["choices"][0]
             if not isinstance(choice, dict):
                 raise TypeError("模型选择项无效")
-            if (minimax or purpose == "document_report") and choice.get("finish_reason") != "stop":
+            if (minimax or purpose in {"document_report", "eight_d_generation", "quality_slides"}) and choice.get("finish_reason") != "stop":
                 raise DeepSeekError("报告正文章节未确认完整结束")
             content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError, ValueError) as exc:

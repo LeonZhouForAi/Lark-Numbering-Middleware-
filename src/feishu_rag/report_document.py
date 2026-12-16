@@ -29,6 +29,7 @@ class ReportRequest:
     needs_knowledge: bool = False
     review: bool = False
     missing_basis: bool = False
+    pptx: bool = False
 
     @property
     def quality_format(self) -> str:
@@ -70,6 +71,18 @@ _QUERY_FOLLOWUP = re.compile(r"(?:这个|该)?(?:要求|说法|术语|词)(?:是
 _QUOTED_INTRO = re.compile(r"(?:制度|说明|指引|客户|邮件|文件).{0,10}(?:写着|写道|提到|说|要求)\s*[，,：:]?$")
 
 
+_SLIDES = r"(?:PPTX?|PowerPoint|幻灯片|演示文稿)"
+_MAKE_SLIDES = re.compile(
+    rf"(?:^|[，,；;。！!？?\n])\s*(?:(?:请你|请|帮我|给我|麻烦|需要|想要)\s*){{0,3}}"
+    rf"(?:(?P<basis>(?:{_BASIS}|把|将)[^；;。！？!?\n]{{1,110}}?)\s*)?"
+    r"(?:生成|制作|导出|输出|整理成|转成|做成|做|写|出具)\s*(?:一份|一版|一个|个|份)?\s*"
+    rf"(?P<label>(?:(?:可编辑的?|完整的?|质量|品质|异常|问题|分析|汇报|初版|初稿|草稿|报告|8\s*D|RCA|FA|根因|失效)\s*){{0,9}}"
+    rf"(?:[，,]?\s*(?:用|以|要求|输出为|格式为)?\s*)?{_SLIDES}\s*"
+    r"(?:(?:的|版|格式|8\s*D|RCA|FA|质量|品质|异常|问题|分析|汇报|初稿|报告|草稿|根因|失效)\s*){0,9})"
+    r"(?:吧|一下)?(?=$|[，,；;。！!？?：:\n])", re.I,
+)
+
+
 def parse_document_request(question: str) -> ReportRequest | None:
     """Keep report writing separate from existing-file retrieval and help."""
     question = question.strip()
@@ -79,6 +92,18 @@ def parse_document_request(question: str) -> ReportRequest | None:
     named = tuple(dict.fromkeys(name for group in _SOURCE_PATTERN.findall(question) for name in re.findall(r"《([^》]+)》", group)))
     attachment = references_attachment(question)
     needs_knowledge = bool(named or re.search(r"知识库|库里(?:的)?资料|现行(?:制度|资料|文件)|历史(?:案例|记录)", question))
+    slide = _MAKE_SLIDES.search(question) if re.search(_SLIDES, question, re.I) else None
+    if slide and (_QUERY_BASIS_END.search(slide["basis"] or "") or _QUERY_FOLLOWUP.search(question[slide.end():])
+                  or _QUOTED_INTRO.search(question[:slide.start()].rstrip())):
+        return None
+    if slide:
+        label = re.sub(r"\s+", "", slide["label"]).upper()
+        kind = next((k for k in ("8D", "RCA", "FA") if k in label), "8D")
+        title = {"8D": "8D 品质异常处理报告", "RCA": "RCA 根因分析报告", "FA": "FA 失效分析报告"}[kind]
+        parts = (question[:slide.start()], question[slide.end():])
+        records = "\n".join(part.strip("，,；;。！!？?：:\n ") for part in parts).strip()
+        refers_to_upload = attachment or bool(re.fullmatch(r"(?:把|将)(?:这份|上面|本次)?附件", slide["basis"] or ""))
+        return ReportRequest(title, question, records, kind == "8D", refers_to_upload, named, needs_knowledge, pptx=True)
     if prior is not None and not attachment:
         return ReportRequest("8D 品质异常处理报告", question, prior[1], True, False, named, needs_knowledge)
     review = re.match(
