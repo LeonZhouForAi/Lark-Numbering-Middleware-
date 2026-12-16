@@ -777,8 +777,21 @@ class RagService:
             for page, item, _ in limits:
                 model_source[page] = re.sub(r"(?m)^\d+\s+" + re.escape(item) + r"[ \t].*[●○].*$", "", model_source[page])
         data = {"物料": material, "检验项目": field or "来料检验概览", "规范正文": model_source}
-        notice = f"【待确认】{title.removesuffix('.md')} 中未核实该项依据。可回复“原文”核对。"
-        fallback = RagAnswer("\n".join([*warnings, notice]), [], "insufficient", knowledge_revision=revision)
+
+        def render(text, cited):
+            for page, item, criterion in limits:
+                cited.add(page)
+                text += f"\n{item}：{criterion}"
+            locations = "、".join(page for page in source if page in cited)
+            label = f"{title.removesuffix('.md')}｜版本 {version}｜{locations}"
+            content = "\n".join([*warnings, text])
+            return RagAnswer(f"{content}\n\n依据：{label}", [], knowledge_revision=revision)
+
+        if limits:
+            fallback = render("以下为可核对的部分检验条款，其余项目请回复“原文”查看。", set())
+        else:
+            notice = f"【待确认】{title.removesuffix('.md')} 中未核实该项依据。可回复“原文”核对。"
+            fallback = RagAnswer("\n".join([*warnings, notice]), [], "insufficient", knowledge_revision=revision)
         try:
             result = self.llm.complete_json(rules, json.dumps(data, ensure_ascii=False), purpose="answer")
         except DeepSeekError:
@@ -808,15 +821,7 @@ class RagService:
             cited.update(hits)
         if not cited:
             return fallback
-        if limits:
-            # Conditions must stay attached to their item even if the model omits the comparator.
-            for page, item, criterion in limits:
-                cited.add(page)
-                answer += f"\n{item}：{criterion}"
-        locations = "、".join(page for page in source if page in cited)
-        label = f"{title.removesuffix('.md')}｜版本 {version}｜{locations}"
-        content = "\n".join([*warnings, answer])
-        return RagAnswer(f"{content}\n\n依据：{label}", [], knowledge_revision=revision)
+        return render(answer, cited)
 
     def answer_quality_lookup(self, state, scope: RetrievalScope | None = None) -> RagAnswer:
         part, kind, detail = state

@@ -1032,3 +1032,15 @@ def test_combined_spec_excludes_other_material_across_pages():
     assert material_pages(pages, "FPC")["第6页"] == "5.8 检验注意事项\n共同要求"
     assert material_pages(pages, "PCBA")["第4页"] == "通用条款"
     assert "零件浮起" in material_pages(pages, "FPCA")["第6页"]
+
+
+def test_unmatched_quote_still_allows_verified_rows_only(app):
+    body = "## 第 4 页\n5.6 FPC检验标准：\n7 焊盘漏镀 焊盘漏镀≥焊盘面积的1/5，不可接受。 ● /"
+    title = "HBW-PZ-LCM-SIP-010 FPC&FPCA来料检验规范.md"
+    app[0].apply_document_snapshot([PreparedDocument("demo", title, "p", "digest",
+        (Chunk("i", "demo", title, body),), markdown=body, document_version="A2")])
+    with patch.object(app[1], "complete_json", return_value={"answer": "错误回答", "evidence_quotes": ["虚假引文"]}):
+        send(app, event("verified-only", text="FPC外观"))
+    answer = app[2].replies[-1][1]
+    assert "错误回答" not in answer and "部分检验条款" in answer
+    assert "焊盘漏镀≥焊盘面积的1/5" in answer and "第4页" in answer
