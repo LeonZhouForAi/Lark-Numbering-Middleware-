@@ -34,6 +34,25 @@ def incoming_materials(title):
     return {v for v in re.split(r"[&、/]", stem) if v}
 
 
+def sampling_conflicts(source, field):
+    """Flag conflicting general and item-specific AQL values without choosing a rule."""
+    general = {}
+    for page, body in source.items():
+        for grade, value in re.findall(r"缺陷\s*[（(](MA|MI)[）)]\s*[:：]\s*AQL\s*=\s*(\d+(?:\.\d+)?)", body):
+            general[grade] = (page, value)
+    warnings = []
+    for page, body in source.items():
+        rows = re.findall(r"(?m)^\d+[ \t]*([\u3400-\u9fff]{1,12})\s+(MA|MI)\s+AQL\s*/\s*(\d+(?:\.\d+)?)", body)
+        for item, grade, value in rows:
+            if grade not in general or field not in ("", item, "抽样", "AQL", "允收", "检验标准", "检验项目"):
+                continue
+            ref, base = general[grade]
+            if float(value) != float(base):
+                warnings.append(f"【待确认】{item}抽样：{ref}通用{grade}条款为AQL {base}，"
+                                f"{page}{item}行标为{grade}、AQL {value}。适用值请文控核对。")
+    return warnings
+
+
 def incoming_lookup(question, previous, titles):
     q = re.sub(r"\s+", "", unicodedata.normalize("NFKC", question)).upper().strip("?。!")
     q = re.sub(r"^(?:麻烦|请问|帮我|请|查一下|查询|那|还有|再说下)+", "", q)

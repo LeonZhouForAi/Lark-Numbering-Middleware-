@@ -16,7 +16,7 @@ from .fulltext import (
     markdown_section, markdown_toc, parse_fulltext_request,
 )
 from .models import RetrievalScope, SearchResult
-from .quality_lookup import control_values, incoming_lookup, incoming_materials, instruction_sections, quality_lookup
+from .quality_lookup import control_values, incoming_lookup, incoming_materials, instruction_sections, quality_lookup, sampling_conflicts
 from .llm import DeepSeekError
 from .report_draft import REPORT_HELP, REPORT_NEEDS_FACTS, parse_report_request, references_attachment
 from .report_document import (
@@ -757,14 +757,21 @@ class RagService:
             "概览要涵盖主要检验项目、关键判定和需查图纸的项目；追问只答所问项目。"
             "保留单位、适用条件和区间边界，不拼接不同项目，不把测试分档当尺寸公差。"
             "原表断行导致符号或指数无法确认的，写待核对。没有依据时 answer 留空。"
-            "返回JSON对象，answer为不超过550字的中文回答，evidence_quotes为逐字引自正文的短句列表。"
+            '只返回形如{"answer":"中文简答","evidence_quotes":["原文短引"]}的JSON对象，回答分行列要点，最多450字。'
             "每个要点给出一条6至18字的连续原文短引，必须在同一页内，跨页内容分开引用，保留符号及单位。"
             "只答当前检验项目。厚度问题分清标称厚度、片间厚度差和单片厚度差，保留适用条件及客户优先要求。"
             "包装问题同时查看进料包装与文末包装注意事项。短引不跨行、不改变原文标点。优先选关键判定句中的片段。"
             "如同一项目不同条款的抽样或判定冲突，列明差异并标待确认。不要在回答中列来源或使用数字加点号编号。"
         )
-        data = {"物料": material, "检验项目": field or "来料检验概览", "规范正文": source}
-        fallback = RagAnswer(f"【待确认】{title.removesuffix('.md')} 中未核实该项依据。可回复“原文”核对。", [], "insufficient", knowledge_revision=revision)
+        warnings = sampling_conflicts(source, field)
+        model_source = source
+        if warnings:
+            rules += "抽样值存在冲突，由系统单独展示，请跳过AQL数值，回答其他判定要求。"
+            model_source = {page: re.sub(r"AQL\s*[=/]\s*\d+(?:\.\d+)?", "AQL待核对", body)
+                            for page, body in source.items()}
+        data = {"物料": material, "检验项目": field or "来料检验概览", "规范正文": model_source}
+        notice = f"【待确认】{title.removesuffix('.md')} 中未核实该项依据。可回复“原文”核对。"
+        fallback = RagAnswer("\n".join([*warnings, notice]), [], "insufficient", knowledge_revision=revision)
         try:
             result = self.llm.complete_json(rules, json.dumps(data, ensure_ascii=False), purpose="answer")
         except DeepSeekError:
@@ -784,15 +791,20 @@ class RagService:
         normalized = {page: citation_text(body) for page, body in source.items()}
         cited = set()
         for quote in quotes:
-            if not isinstance(quote, str) or not quote.strip():
+            if not isinstance(quote, str):
                 return fallback
+            if not quote.strip():
+                continue
             hits = [page for page, body in normalized.items() if citation_text(quote) in body]
             if not hits:
                 return fallback
             cited.update(hits)
+        if not cited:
+            return fallback
         locations = "、".join(page for page in source if page in cited)
         label = f"{title.removesuffix('.md')}｜版本 {version}｜{locations}"
-        return RagAnswer(f"{answer}\n\n依据：{label}", [], knowledge_revision=revision)
+        content = "\n".join([*warnings, answer])
+        return RagAnswer(f"{content}\n\n依据：{label}", [], knowledge_revision=revision)
 
     def answer_quality_lookup(self, state, scope: RetrievalScope | None = None) -> RagAnswer:
         part, kind, detail = state

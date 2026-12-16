@@ -39,6 +39,8 @@ def wants_attachment(text: str, previous=()) -> bool:
         return False
     if references_attachment(text) or _CURRENT_UPLOAD.search(text):
         return True
+    if re.search(r"怎么写|如何写|哪些附件|需要什么附件|有哪些要求|审核流程|审批流程", text):
+        return False
     if re.search(r"(?:这份|这个|上面|上述|刚才|上次|之前|刚发|上传)的?(?:报告|文件|图片|材料|资料|表格|草稿|附件|PPT)"
                  r"|(?:附件中|附件里|附件内|附件上|附件的内容|结合这些异常记录)"
                  r"|(?:审核|分析|修改|总结|读取|解析|复核|检查|识别|整理|看看|查看|提取)(?:一下)?(?:这份|这张|刚才的|刚上传的)?(?:附件|报告|草稿|PPT|图片|文件内容)"

@@ -960,7 +960,7 @@ def test_history_does_not_steal_incoming_topics_or_short_followups(app):
 def test_history_is_opt_in_for_general_questions_and_task_revisions(app):
     ws, task = _seed_named_control_plan_and_unrelated_attachment(app)
     with patch.object(app[3], "answer", return_value=RagAnswer("知识库回答", [])):
-        for i, q in enumerate(("报销需要哪些附件？", "出差标准", "未收录部件来料", "附件审批流程是什么？")):
+        for i, q in enumerate(("报销需要哪些附件？", "出差标准", "未收录部件来料", "附件审批流程是什么？", "质量分析报告怎么写？")):
             send(app, event(f"general-{i}", text=q))
             assert app[2].replies[-1][1] == "知识库回答"
     assert ws.active("user-a", "chat-a") == task
@@ -1001,3 +1001,13 @@ def test_short_explicit_attachment_eight_d_still_delivers_word(app):
     _seed_named_control_plan_and_unrelated_attachment(app)
     send(app, event("short-doc", text="根据这个附件生成8D"))
     assert "无关附件的私有记录" in report_text(report_doc(app[2]))
+
+
+def test_general_and_item_sampling_values_are_not_silently_merged():
+    from feishu_rag.quality_lookup import sampling_conflicts
+    source = {"第4页": "5.4.3 严重缺陷(MA)：AQL=0.25；\n1包装 MA\nAQL/\n0.65"}
+    for field in ("", "包装", "抽样"):
+        warning, = sampling_conflicts(source, field)
+        assert "待确认" in warning and "0.25" in warning and "0.65" in warning
+    assert not sampling_conflicts(source, "厚度")
+    assert not sampling_conflicts({"正文": source["第4页"].replace("0.65", "0.25")}, "包装")
