@@ -16,7 +16,10 @@ from .fulltext import (
     markdown_section, markdown_toc, parse_fulltext_request,
 )
 from .models import RetrievalScope, SearchResult
-from .quality_lookup import control_values, incoming_lookup, incoming_materials, instruction_sections, quality_lookup, sampling_context
+from .quality_lookup import (
+    control_values, incoming_lookup, incoming_materials, inspection_limits, instruction_sections,
+    material_pages, quality_lookup, sampling_context,
+)
 from .llm import DeepSeekError
 from .report_draft import REPORT_HELP, REPORT_NEEDS_FACTS, parse_report_request, references_attachment
 from .report_document import (
@@ -763,9 +766,16 @@ class RagService:
             "包装问题同时查看进料包装与文末包装注意事项。短引不跨行、不改变原文标点。优先选关键判定句中的片段。"
             "如同一项目不同条款的抽样或判定冲突，列明差异并标待确认。不要在回答中列来源或使用数字加点号编号。"
         )
+        if len(incoming_materials(title)) > 1:
+            source = material_pages(source, material)
         warnings, model_source = sampling_context(source, field)
         if warnings:
             rules += "下列项目的抽样差异由系统另列，禁止代选，不引用提示本身。其他等级按原文正常回答。" + " ".join(warnings)
+        limits = inspection_limits(source, field)
+        if limits:
+            rules += "由系统另列的项目不写入正文，只总结其他项目，不合并判定条件。"
+            for page, item, _ in limits:
+                model_source[page] = re.sub(r"(?m)^\d+\s+" + re.escape(item) + r"[ \t].*[●○].*$", "", model_source[page])
         data = {"物料": material, "检验项目": field or "来料检验概览", "规范正文": model_source}
         notice = f"【待确认】{title.removesuffix('.md')} 中未核实该项依据。可回复“原文”核对。"
         fallback = RagAnswer("\n".join([*warnings, notice]), [], "insufficient", knowledge_revision=revision)
@@ -798,6 +808,11 @@ class RagService:
             cited.update(hits)
         if not cited:
             return fallback
+        if limits:
+            # Conditions must stay attached to their item even if the model omits the comparator.
+            for page, item, criterion in limits:
+                cited.add(page)
+                answer += f"\n{item}：{criterion}"
         locations = "、".join(page for page in source if page in cited)
         label = f"{title.removesuffix('.md')}｜版本 {version}｜{locations}"
         content = "\n".join([*warnings, answer])

@@ -56,6 +56,40 @@ def sampling_context(source, field):
     return warnings, model_source
 
 
+def material_pages(source, material):
+    """Keep common clauses and the applicable subsection of combined inspection standards."""
+    include = True
+    selected = {}
+    for page, text in source.items():
+        lines = []
+        for line in text.splitlines():
+            if re.match(r"^\d+\.\d+\s+", line):
+                heading = re.match(r"^\d+\.\d+\s+([A-Z]+(?:&[A-Z]+)*)检验标准", line)
+                include = not heading or material in heading[1].split("&")
+            if include:
+                lines.append(line)
+        if lines:
+            selected[page] = "\n".join(lines)
+    return selected
+
+
+def inspection_limits(source, field):
+    """Keep one-line inspection criteria intact when a table row has an explicit threshold."""
+    rows = []
+    if field not in ("", "外观", "检验项目", "判定标准", "检验标准"):
+        return rows
+    for page, text in source.items():
+        for line in text.splitlines():
+            match = re.fullmatch(r"\d+\s+([\u3400-\u9fff]{2,12})\s+(.{1,90}?)\s*[●○].*", line)
+            if not match or not re.search(r"[≥≤≦≧＜＞><]", match[2]):
+                continue
+            item, criterion = match.groups()
+            if re.search(r"不可接受允许|不允许允许", criterion):
+                criterion = "【待确认】原文判定措辞冲突，请文控核对。"
+            rows.append((page, item, criterion))
+    return rows
+
+
 def incoming_lookup(question, previous, titles):
     q = re.sub(r"\s+", "", unicodedata.normalize("NFKC", question)).upper().strip("?。!")
     q = re.sub(r"^(?:麻烦|请问|帮我|请|查一下|查询|那|还有|再说下)+", "", q)

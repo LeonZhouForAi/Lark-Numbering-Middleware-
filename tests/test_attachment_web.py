@@ -1014,3 +1014,21 @@ def test_general_and_item_sampling_values_are_not_silently_merged():
         assert "待确认" in warning and "0.25" in warning and "0.65" in warning
     assert sampling_context(source, "厚度") == ([], source)
     assert not sampling_context({"正文": source["第4页"].replace("0.65", "0.25")}, "包装")[0]
+
+
+def test_incoming_threshold_is_kept_with_condition_and_ambiguous_wording_flagged():
+    from feishu_rag.quality_lookup import inspection_limits
+    page = {"第4页": "7 焊盘漏镀 焊盘漏镀≥焊盘面积的1/5，不可接受。 ● /\n8 焊盘覆盖 不覆盖≥焊盘面积的1/5，不可接受允许 ● /"}
+    rows = inspection_limits(page, "外观")
+    assert rows[0] == ("第4页", "焊盘漏镀", "焊盘漏镀≥焊盘面积的1/5，不可接受。")
+    assert "待确认" in rows[1][2]
+    assert inspection_limits(page, "包装") == []
+
+
+def test_combined_spec_excludes_other_material_across_pages():
+    from feishu_rag.quality_lookup import material_pages
+    pages = {"第4页": "通用条款\n5.6 FPC检验标准：\n焊盘", "第5页": "导线\n5.7 FPCA&PCBA检验标准：",
+             "第6页": "零件浮起\n5.8 检验注意事项\n共同要求"}
+    assert material_pages(pages, "FPC")["第6页"] == "5.8 检验注意事项\n共同要求"
+    assert material_pages(pages, "PCBA")["第4页"] == "通用条款"
+    assert "零件浮起" in material_pages(pages, "FPCA")["第6页"]
