@@ -15,6 +15,7 @@ from pathlib import Path
 from .fulltext import DIRECT_TEXT_MAX_BYTES, markdown_toc
 from .llm import DeepSeekError
 from .models import RetrievalScope
+from .report_draft import references_attachment
 from .rag import RagAnswer, RagService, UNSAFE_ANSWER, UPDATING_ANSWER
 
 
@@ -28,6 +29,26 @@ _UNKNOWN = "本次生成请求结果不明，已停止自动重试；如需重�
 _RUNNING = "本次请求正在处理中或结果尚未确认，重复事件不会重新调用模型，请稍后查看。"
 _INVALID = "模型返回的资料格式无效，未保存草稿，也不会自动重试；如需重新生成，请发送一条新消息。"
 _UPLOAD = "当前没有可用的附件任务，请先在本聊天上传附件，再说明需要生成或修改的资料。"
+
+
+def wants_attachment(text: str, previous=()) -> bool:
+    """A live task provides material, not a default destination for every message."""
+    if text in ATTACHMENT_CONTROLS:
+        return True
+    if re.search(r"(?:不(?:用|要|需要)|无需|别|不必)(?:使用|结合|参考|分析|看)?(?:之前的|刚上传的|这份|当前|本次)?附件", text):
+        return False
+    if references_attachment(text) or _CURRENT_UPLOAD.search(text):
+        return True
+    if re.search(r"(?:这份|这个|上面|上述|刚才|上次|之前|刚发|上传)的?(?:报告|文件|图片|材料|资料|表格|草稿|附件|PPT)"
+                 r"|(?:附件中|附件里|附件内|附件上|附件的内容|结合这些异常记录)"
+                 r"|(?:审核|分析|修改|总结|读取|解析|复核|检查|识别|整理|看看|查看|提取)(?:一下)?(?:这份|这张|刚才的|刚上传的)?(?:附件|报告|草稿|PPT|图片|文件内容)"
+                 r"|生成分析资料|整理.{0,8}(?:改善方案|分析草稿)", text, re.I):
+        return True
+    return bool(previous and previous[1] == "attachment" and re.search(
+        r"^(?:请|帮我)?(?:(?:继续|接着)(?:分析|审核|完善|补充|修改|刚才|上次|[。！!?？]?$)"
+        r"|再分析|补充一下|改成|改为|精简|扩写|分析一下|审核一下|列出缺失|根因呢|还有什么问题)", text))
+
+
 _SOURCE_OUTPUT = re.compile(
     r"(?im)^\s*(?:(?:#{1,6}|>|[-+*])\s*)*(?:\*\*|__)?\s*"
     r"(?:资料来源|参考资料|参考文档|依据文档|来源|出处|引用|sources?|references?)"

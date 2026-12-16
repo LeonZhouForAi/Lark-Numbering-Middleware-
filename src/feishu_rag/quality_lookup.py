@@ -17,6 +17,59 @@ _DRAWING_DETAILS = {"二维码位置", "贴附精度", "绑定精度", "精度�
 _INSTRUCTION_SECTIONS = ("作业步骤", "注意事项", "点检记录", "异常反馈")
 
 
+_INCOMING_FIELDS = (
+    "厚度差", "厚度", "尺寸", "外观", "包装", "抽样", "允收", "性能", "可靠性", "检验环境", "检查环境",
+    "检验条件", "检验工具", "判定标准", "变形", "翘曲", "刮伤", "划伤", "黑白点", "异物", "色差", "脏污",
+    "标签", "环保", "不合格品", "检验项目", "AQL", "检验方法", "检验标准", "来料检验", "原文", "全文",
+)
+_MATERIAL_ALIASES = {"偏光片": "POL", "灯条": "灯条组件", "LGP": "导光板"}
+
+
+def incoming_materials(title):
+    """Derive material names from current inspection titles, including combined specifications."""
+    stem = re.sub(r"\s+", "", unicodedata.normalize("NFKC", title)).upper().split("来料检验")[0]
+    stem = re.sub(r"^HBW(?:-[A-Z0-9]+)+?-\d{3}", "", stem)
+    if stem in {"铝&铁框", "铝铁框", "铝框&铁框"}:
+        return {"铝框", "铁框", "铝铁框", "铝&铁框"}
+    return {v for v in re.split(r"[&、/]", stem) if v}
+
+
+def incoming_lookup(question, previous, titles):
+    q = re.sub(r"\s+", "", unicodedata.normalize("NFKC", question)).upper().strip("?。!")
+    q = re.sub(r"^(?:麻烦|请问|帮我|请|查一下|查询|那|还有|再说下)+", "", q)
+    q = re.sub(r"(?:呢|吗|吧)$", "", q)
+    if previous and previous[1] == "incoming" and q in {"继续", "继续分析刚才的问题", "再详细说说", "再详细一点"}:
+        return previous
+    if q.startswith("HBW-"):
+        matches = [t for t in titles if q in {re.sub(r"\s+", "", t.upper()).removesuffix(".MD"), t.split()[0].upper()}]
+        if len(matches) == 1:
+            materials = incoming_materials(matches[0])
+            if len(materials) == 1:
+                return next(iter(materials)), "incoming", ""
+    names = {name for title in titles for name in incoming_materials(title)}
+    aliases = {**{name: name for name in names}, **_MATERIAL_ALIASES}
+    for alias in sorted(aliases, key=len, reverse=True):
+        if not q.startswith(alias) or aliases[alias] not in names:
+            continue
+        material = aliases[alias]
+        rest = q[len(alias):].lstrip("的")
+        if rest in {"", "来料", "检验", "来料检验", "来料检验规范", "来料检验标准", "检验规范", "来料要求",
+                    "来料检验要求", "来料标准", "来料怎么检验", "来料检验有哪些项目", "来料检验需要检查哪些项目"}:
+            return material, "incoming", ""
+        break
+    else:
+        if not previous or previous[1] != "incoming":
+            return None
+        rest = q
+        material = previous[0]
+    field = re.sub(r"^(?:来料检验|来料|检验的|关于|的)", "", rest).lstrip("的")
+    field = re.sub(r"(?:的?要求|的?标准|是多少|是什么|有哪些|如何判定|怎么判定|怎么检验|怎么测量|多少)+$", "", field)
+    for item in _INCOMING_FIELDS:
+        if item in (rest, field):
+            return material, "incoming", item
+    return None
+
+
 def quality_lookup(question, previous=()):
     """Return a typed (part, intent, detail) tuple; never store free-form messages."""
     if not question or len(question) > 120 or references_attachment(question):

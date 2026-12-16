@@ -919,3 +919,85 @@ def test_learning_source_and_missing_document(app):
         assert result.status == "missing" and model.call_count == 0
         send(app, event("learn-doc", text="学习《终检学习说明》，纯文字"))
         assert part in model.call_args.args[1] and "版本 B0" in app[2].replies[-1][1]
+
+
+def test_history_does_not_steal_incoming_topics_or_short_followups(app):
+    ws, task = _seed_named_control_plan_and_unrelated_attachment(app)
+    docs = []
+    for key, name in enumerate(("导光板", "FPC&FPCA&PCBA", "膜材", "新材料")):
+        title = f"HBW-PZ-LCM-SIP-{100+key} {name}来料检验规范.md"
+        body = f"版本号: A0\n## 第 4 页\n{name}检验依据。\n厚度按图纸。\n外观不可有污渍。\n包装防护。"
+        docs.append(PreparedDocument(str(key), title, str(key), str(key),
+                                     (Chunk(str(key), str(key), title, body),), markdown=body))
+    app[0].apply_document_snapshot(docs)
+    inputs = []
+
+    def reply(rules, data, **kwargs):
+        assert kwargs["purpose"] == "answer" and "无关附件" not in data
+        inputs.append(data)
+        return {"answer": "厚度按图纸。", "evidence_quotes": ["厚度按图纸"]}
+
+    with patch.object(app[1], "complete_json", side_effect=reply):
+        for i, (question, name, detail) in enumerate([
+            ("导光板来料", "导光板", ""), ("厚度呢", "导光板", "厚度"),
+            ("外观呢", "导光板", "外观"), ("包装要求呢", "导光板", "包装"),
+            ("FPC来料", "FPC", ""), ("厚度呢", "FPC", "厚度"),
+            ("膜材检验", "膜材", ""), ("新材料来料", "新材料", ""),
+        ]):
+            send(app, event(f"route-{i}", text=question))
+            answer = app[2].replies[-1][1]
+            assert name in answer and "A0" in answer and "第4页" in answer
+            assert detail in app[0].quality_context("user-a", "chat-a")[2]
+            assert len(inputs) == i+1
+        assert "导光板" not in inputs[5]
+    assert not app[2].files and ws.active("user-a", "chat-a") == task
+    assert not app[0].quality_context("user-b", "chat-a")
+    assert not app[0].quality_context("user-a", "chat-b")
+    send(app, event("explicit", text="请分析刚才上传的附件"))
+    assert "资料草稿" in app[2].replies[-1][1]
+
+
+def test_history_is_opt_in_for_general_questions_and_task_revisions(app):
+    ws, task = _seed_named_control_plan_and_unrelated_attachment(app)
+    with patch.object(app[3], "answer", return_value=RagAnswer("知识库回答", [])):
+        for i, q in enumerate(("报销需要哪些附件？", "出差标准", "未收录部件来料", "附件审批流程是什么？")):
+            send(app, event(f"general-{i}", text=q))
+            assert app[2].replies[-1][1] == "知识库回答"
+    assert ws.active("user-a", "chat-a") == task
+    for i, q in enumerate(("这份报告的根因有没有问题", "继续分析刚才的问题", "改成表格")):
+        send(app, event(f"analysis-{i}", text=q))
+        assert "资料草稿" in app[2].replies[-1][1]
+    assert app[1].calls == 3
+
+
+def test_incoming_respects_scope_expiry_and_evidence(app):
+    store, model, feishu, rag = app
+    _seed_named_control_plan_and_unrelated_attachment(app)
+    title = "HBW-PZ-LCM-SIP-188 测试膜来料检验规范.md"
+    body = "版本号: A2\n## 第 2 页\n1.检查环境\n5.3.4.1 外观按签样检查。"
+    store.apply_document_snapshot([PreparedDocument("film", title, "film", "hash",
+        (Chunk("film", "film", title, body),), space_id="QA", markdown=body)])
+    item = rag.lookup_topic("测试膜来料")
+    assert item == ("测试膜", "incoming", "")
+    denied = RetrievalScope(frozenset({"other"}))
+    assert rag.lookup_topic("测试膜来料", (), denied) is None
+    assert rag.answer_quality_lookup(item, denied).status == "missing"
+    assert model.calls == 0
+    with patch.object(model, "complete_json", return_value={"answer": "套用其他型号", "evidence_quotes": ["虚构引文"]}):
+        send(app, event("material-first", text="测试膜来料"))
+    assert "待确认" in feishu.replies[-1][1] and "套用" not in feishu.replies[-1][1]
+    assert store.quality_context("user-a", "chat-a") == item
+    with patch("feishu_rag.store.time.time", return_value=2**34):
+        assert store.quality_context("user-a", "chat-a") == ()
+    with patch.object(model, "complete_json", return_value={"answer": "按签样检查", "evidence_quotes": ["按签样检查"]}):
+        send(app, event("material-followup", text="外观呢"))
+    assert "版本 A2" in feishu.replies[-1][1]
+    send(app, event("material-source", text="原文"))
+    assert "5.3.4.1" in feishu.replies[-1][1]
+    assert not feishu.files
+
+
+def test_short_explicit_attachment_eight_d_still_delivers_word(app):
+    _seed_named_control_plan_and_unrelated_attachment(app)
+    send(app, event("short-doc", text="根据这个附件生成8D"))
+    assert "无关附件的私有记录" in report_text(report_doc(app[2]))

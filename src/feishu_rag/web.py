@@ -11,7 +11,7 @@ from dataclasses import replace
 from typing import Any
 
 from .attachment_parse import parse_attachment, validate_filename
-from .attachment_tasks import ATTACHMENT_CONTROLS, AttachmentAnalysis, AttachmentAnswer, AttachmentWorkspace
+from .attachment_tasks import ATTACHMENT_CONTROLS, AttachmentAnalysis, AttachmentAnswer, AttachmentWorkspace, wants_attachment
 from .config import ConfigError, Settings
 from .faq import FaqService
 from .feishu_client import FeishuAPIError, FeishuClient, FeishuReplyNotSentError
@@ -41,7 +41,7 @@ ATTACHMENT_HELP = (
     "支持PDF（最多60页）、DOCX、XLSX、PPTX（最多200页）、TXT/MD/CSV及PNG/JPG/WEBP文字OCR。"
     "旧版Office请另存为新格式；DWG不处理。图片仅识别文字，不能代替视觉检验。\n"
     "例：结合这些异常记录和已有经验，整理一份待验证的改善方案，列出缺失信息。\n"
-    "附件仅用于当前用户、当前聊天的本次任务，不自动进入知识库。任务创建后24小时失效；"
+    "普通问题直接查知识库；分析上传材料请明确说“分析附件”。附件仅用于当前用户、当前聊天的本次任务，不自动进入知识库。任务创建后24小时失效；"
     "发送“清空附件”或“结束本次任务”可清空。生成后再上传新附件会开始新任务。"
     "群聊中的回复仍对群成员可见，任务隔离不等于群消息保密。资料均为待人工核对草稿。"
 )
@@ -130,7 +130,7 @@ def _attachment_answer(workspace, actor, chat, message_id, attachment, feishu):
         )
         warnings = cached["warnings"] if cached else parsed.warnings
         text = (f"本次任务已接收{snapshot['file_count']}份附件。仅供你在本聊天的本次任务使用，不自动入库。"
-                "请继续上传，或直接说明希望生成、分析或修改什么资料。任务24小时后失效；可发送“清空附件”。")
+                "请继续上传，或发送“分析附件”等明确要求。普通提问直接查询知识库。任务24小时后失效；可发送“清空附件”。")
         if warnings:
             text += "\n转换提示：" + "；".join(warnings)
         return AttachmentAnswer(text, [], task_id=snapshot["id"], task_revision=snapshot["revision"])
@@ -321,15 +321,21 @@ def handle_event(
                         if valid_question else None)
             quality = None
             study = None
+            use_attachment = False
             if valid_question and actor_id and isinstance(chat_id, str) and chat_id.strip() and isinstance(store, IndexStore):
                 previous = store.quality_context(actor_id, chat_id)
                 study = study_request(question, previous) if attachment is None else None
+                use_attachment = wants_attachment(question, previous)
                 if study is not None:
                     store.remember_quality_context(actor_id, chat_id, ("", "learning", str(study.day)) if 0 <= study.day <= len(STEPS) else previous)
+                elif question in ATTACHMENT_CONTROLS:
+                    store.remember_quality_context(actor_id, chat_id, None)
+                elif use_attachment or (document and document.attachment):
+                    store.remember_quality_context(actor_id, chat_id, ("", "attachment", ""))
                 else:
-                    quality = quality_lookup(question, previous)
-                if study is None and (quality or previous):
-                    store.remember_quality_context(actor_id, chat_id, quality)
+                    quality = rag.lookup_topic(question, previous) if isinstance(rag, RagService) else quality_lookup(question, previous)
+                    if quality or previous:
+                        store.remember_quality_context(actor_id, chat_id, quality)
             if study is not None:
                 answer = study_answer(rag, study)
             elif question == "附件怎么用":
@@ -357,7 +363,7 @@ def handle_event(
                 answer = rag.answer_quality_lookup(quality)
             elif question and len(question) <= getattr(rag, "question_max_chars", 2000) and is_knowledge_document_lookup(question):
                 answer = rag.answer(question)
-            elif attachment is not None or (actor_id and isinstance(chat_id, str) and chat_id.strip() and isinstance(store, IndexStore)):
+            elif attachment is not None or use_attachment:
                 if not actor_id or not isinstance(chat_id, str) or not chat_id.strip() or not isinstance(store, IndexStore):
                     answer = RagAnswer("未取得可靠的用户身份或聊天标识，无法建立附件任务；请在飞书与本机器人私聊重试。", [])
                 else:
@@ -365,6 +371,8 @@ def handle_event(
                     if attachment is not None:
                         ppt_upload = isinstance(attachment[0], str) and attachment[0].lower().endswith(".pptx")
                         answer = _attachment_answer(workspace, actor_id, chat_id, message_id, attachment, feishu)
+                        if isinstance(answer, AttachmentAnswer):
+                            store.remember_quality_context(actor_id, chat_id, ("", "attachment", ""))
                     elif len(question) > getattr(rag, "question_max_chars", 2000):
                         answer = RagAnswer("要求过长，请缩短问题后重试；附件无需重复粘贴。", [])
                     else:

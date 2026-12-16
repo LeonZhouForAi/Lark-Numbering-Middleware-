@@ -89,6 +89,11 @@ def parse_document_request(question: str) -> ReportRequest | None:
         content = (review["text"] or "").strip()
         return ReportRequest(review["kind"].upper() + "报告审核", question, content,
                              attachment=bool(review["file"]) or not content, review=True)
+    if attachment and re.fullmatch(
+        r"(?:请|帮我|请帮我)?(?:根据|用|按|结合|基于)(?:这个|这份|当前|本次|这些|已上传的)?附件"
+        r"(?:生成|写|起草|做)(?:一份)?\s*8\s*D(?:初稿|草稿)?[。!]?", question, re.I
+    ):
+        return ReportRequest("8D 品质异常处理报告", question, eight_d=True, attachment=True)
     command = _MAKE.search(question)
     if not command:
         return None
