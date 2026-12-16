@@ -17,7 +17,7 @@ from .fulltext import (
 )
 from .models import RetrievalScope, SearchResult
 from .quality_lookup import (
-    control_values, five_why_summary, incoming_lookup, incoming_materials, inspection_limits, instruction_sections,
+    control_preview, control_revision, control_values, five_why_summary, incoming_lookup, incoming_materials, inspection_limits, instruction_sections,
     material_pages, quality_lookup, sampling_context,
 )
 from .llm import DeepSeekError
@@ -908,15 +908,9 @@ class RagService:
             else:
                 originals = [row for title in self.store.part_catalog(part, topic, scope, originals=True)
                              for row in self.store.fulltext_candidates(title, scope, originals=True) if row["title"] == title]
-            links = []
-            for row in originals:
-                node = re.fullmatch(r"feishu:[^:]+:([A-Za-z0-9]+)", row["source_id"])
-                suffixes = (".dwg",) if kind == "drawing" else (".xlsx", ".xls")
-                if node and row["title"].lower().endswith(suffixes) and not self._unsafe_report_text(row["title"]):
-                    links.append(f"{row['title']}\nhttps://www.feishu.cn/wiki/{node[1]}")
+            links = self._original_links(originals, kind)
             if links:
-                prefix = "打开原件（按飞书文件权限访问）" if len(links) == 1 else "匹配到多份原件，请核对版本"
-                return text_if_current(prefix + "：\n" + "\n".join(links))
+                return text_if_current(links)
             if kind == "check_sheet":
                 return text_if_current("未定位到该名称的可访问检查表原件，请核对所在知识空间及文件名。", "missing")
         if kind in {"model", "control"}:
@@ -1030,10 +1024,35 @@ class RagService:
             )
         return RagAnswer(UPDATING_ANSWER, [], "insufficient")
 
+    def _original_links(self, originals, kind):
+        links = []
+        suffixes = (".dwg",) if kind == "drawing" else (".xlsx", ".xls")
+        for row in originals:
+            node = re.fullmatch(r"feishu:[^:]+:([A-Za-z0-9]+)", row["source_id"])
+            if node and row["title"].lower().endswith(suffixes) and not self._unsafe_report_text(row["title"]):
+                links.append(f"{row['title']}\nhttps://www.feishu.cn/wiki/{node[1]}")
+        if not links:
+            return ""
+        prefix = "打开原件（按飞书文件权限访问）" if len(links) == 1 else "匹配到多份原件，请核对版本"
+        return prefix + "：\n" + "\n".join(links)
+
     def answer_named_document(self, question, scope=None):
         if not isinstance(self.store, IndexStore) or references_attachment(question):
             return None
-        return self._answer_fulltext(FulltextRequest(question), scope, show_version=True, exact_only=True)
+        target = re.sub(r"^(?:请你|请|麻烦|帮我|给我)*\s*(?:搜索|搜|查找|找|查询|查)(?:一下)?\s*[:：]?\s*",
+                        "", question.strip()).strip(" 《》?？。")
+        plan = re.fullmatch(r"HBW-(?:[A-Z0-9]+-)+\d{3}\s*[A-Z]\d+\s*(?:HJR)?\d{6}D?\s*控制计划"
+                            r"(?:[(（]\d+[)）])?(?:\.xlsx?)?", target, re.I)
+        if plan:
+            revision = self.store.knowledge_revision()
+            originals = self.store.fulltext_candidates(target, scope, originals=True, exact_only=True)
+            links = self._original_links(originals, "control")
+            if links:
+                return RagAnswer(links, [], knowledge_revision=revision)
+        answer = self._answer_fulltext(FulltextRequest(target), scope, show_version=True, exact_only=True)
+        if plan and answer is None:
+            return RagAnswer("【待确认】未找到编号、版次和型号均一致的现行控制计划，请核对文件名。", [], "missing")
+        return answer
 
     def _answer_fulltext(self, request, scope: RetrievalScope | None, *, show_version=False, exact_only=False):
         for attempt in range(2):
@@ -1087,7 +1106,12 @@ class RagService:
                         warnings = json.loads(row["conversion_warnings"] or "[]")
                         notice = ("转换提示：" + "；".join(warnings) + "\n\n") if warnings else ""
                         if show_version:
-                            notice = f"依据：{row['title']}｜版本：{row['document_version'] or '待确认'}\n\n" + notice
+                            version = row["document_version"] or control_revision(row["title"], markdown)
+                            notice = f"依据：{row['title']}｜版本：{version or '待确认'}\n\n" + notice
+                        if "控制计划" in row["title"] and request.chapter is None and len(markdown.encode("utf-8")) > DIRECT_TEXT_MAX_BYTES:
+                            preview = control_preview(markdown)
+                            if preview and len(preview) <= 400 and "<" not in preview and not self._unsafe_report_text(preview):
+                                notice += "表格摘录（工序及检查项目）\n" + preview + "\n\n"
                         if len(markdown.encode("utf-8")) <= DIRECT_TEXT_MAX_BYTES:
                             answer = RagAnswer(notice + markdown, [])
                         else:

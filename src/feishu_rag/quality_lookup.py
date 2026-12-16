@@ -149,7 +149,7 @@ def quality_lookup(question, previous=()):
     old_part, old_kind, old_detail = previous or ("", "", "")
     tail = re.sub(r"(?:LCM-)?(?:HJR)?[0-9]{6}D?(?![A-Z0-9])", "", normalized)
     tail = re.sub(r"\s+", "", tail)
-    tail = re.sub(r"^(?:我想知道|请问|请你|请|帮我|那|有关|关于|给我|查询|查找|查一下)*", "", tail)
+    tail = re.sub(r"^(?:我想知道|请问|请你|请|帮我|那|有关|关于|给我|搜索一下|搜索|查询|查找|查一下)*", "", tail)
     tail = re.sub(r"^(?:型号|机型)?的?", "", tail)
     tail = re.sub(r"(?:罗列给我|列出来|列出|有哪些|有什么|的?资料|呢)+$", "", tail)
 
@@ -210,6 +210,30 @@ def _table_cells(line):
     if not line.startswith("|") or not line.endswith("|"):
         return ()
     return tuple(cell.strip().replace(r"\n", "\n") for cell in line[1:-1].split("|"))
+
+
+def control_revision(title, markdown):
+    """Confirm the file name against the revision printed in the control-plan header."""
+    header = re.search(r"控制计划编号\s*/\s*版次\s*[:：]\s*(HBW-[A-Z0-9-]+-\d{3})\s+([A-Z]\d+)\s*\|",
+                       markdown[:4000], re.I)
+    if header and re.match(re.escape(header[1]) + r"\s+" + re.escape(header[2]) + r"(?!\d)", title, re.I):
+        return header[2].upper()
+    return ""
+
+
+def control_preview(markdown):
+    """Show process names and checks from the first rows, without guessing merged cells."""
+    rows = []
+    for line in markdown.splitlines():
+        cells = _table_cells(line.strip())
+        if len(cells) < 11 or not cells[0].isdigit():
+            continue
+        labels = [s for s in (cells[1], cells[6], cells[8]) if s not in {"", "-", "NaN"}]
+        if len(labels) >= 2 and cells[1] not in {"", "-", "NaN"}:
+            rows.append(" · ".join(labels).replace("\n", " "))
+        if len(rows) == 3:
+            break
+    return "\n".join(rows)
 
 
 def control_values(markdown, field):

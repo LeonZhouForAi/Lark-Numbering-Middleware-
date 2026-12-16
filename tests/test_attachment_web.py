@@ -1149,3 +1149,49 @@ def test_ppt_generation_requires_direct_instruction(text):
     from feishu_rag.report_document import parse_document_request
 
     assert parse_document_request(text) is None
+
+
+@pytest.mark.parametrize("query", [
+    "搜索一下HBW-PZ-LCM-WI-046 A1 HJR140025D 控制计划",
+    "HBW-PZ-LCM-WI-046  A1  HJR140025D  控制计划",
+    "帮我查找《HBW-PZ-LCM-WI-046 A1 HJR140025D 控制计划》",
+    "搜索一下140025控制计划",
+])
+def test_control_plan_search_uses_current_copy_and_table_without_generation(app, query):
+    title = "HBW-PZ-LCM-WI-046  A1   HJR140025D 控制计划(1).md"
+    body = ("## Sheet1\n| 控制计划编号/版次：HBW-PZ-LCM-WI-046 A1 | NaN |\n"
+            "| 1 | 来料检验 | NaN | - | - | 1 | LCD | - | 外观检查 | ★ | 表面划伤 |\n" + "内容\n" * 700)
+    app[0].apply_document_snapshot([
+        PreparedDocument(k, title, k, k, (Chunk(k, k, title, body),), space_id="quality", markdown=body)
+        for k in ("first", "second")
+    ])
+    send(app, event("prior", "file"))
+    send(app, event("find", text=query))
+    assert app[1].calls == 0
+    assert app[2].files == [(title, body)]
+    assert any("版本：A1" in text and "来料检验" in text and "外观检查" in text and "NaN" not in text
+               for _, text in app[2].replies)
+    hidden = app[3].answer(query, RetrievalScope(frozenset({"other"})))
+    assert not hidden.markdown and "来料检验" not in hidden.text
+
+
+def test_named_plan_search_never_changes_revision_or_part(app):
+    title = "HBW-PZ-LCM-WI-901 A1 HJR731024D 控制计划(1).xlsx"
+    app[0].apply_document_snapshot([PreparedDocument(
+        "feishu:quality:sheetNode", title, "wiki/quality/sheetNode", "hash", (), "quality",
+        parser_version="wiki-original-v1")])
+    for i, (version, part) in enumerate([("A2", "731024D"), ("A1", "731025D"), ("A1", "731024D")]):
+        send(app, event(str(i), text=f"搜索一下HBW-PZ-LCM-WI-901 {version} HJR{part} 控制计划"))
+        assert ("wiki/sheetNode" in app[2].replies[-1][1]) == (i == 2)
+    assert app[1].calls == 0
+
+
+def test_copy_number_does_not_hide_source_conflict_or_change_ordinary_questions(app):
+    title = "HBW-PZ-LCM-WI-901 A1 HJR731024D 控制计划"
+    app[0].apply_document_snapshot([
+        PreparedDocument(k, title + k + ".md", k, k, (Chunk(k, k, title, k),), markdown=k)
+        for k in ("(1)", "(2)")
+    ])
+    assert app[3].answer("搜索一下" + title).status == "ambiguous"
+    assert app[3].answer_named_document(title + "的检验频率是多少？") is None
+    assert app[3].answer_named_document(title + "(2)").text.endswith("(2)")

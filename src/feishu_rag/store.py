@@ -1025,12 +1025,17 @@ class IndexStore:
             metadata_sql = "SELECT d.source_id,d.title,d.document_code FROM documents d " + filters
             key = exact_title_key(query)
             is_code = bool(re.fullmatch(r"HBW(?:-[A-Z0-9]+)+-\d{3}", key, re.I))
-            ids = []
+            ids, copies = [], []
             for row in self.connection.execute(metadata_sql, parameters):
-                if key and (key == exact_title_key(row["title"]) or (is_code and key == (
+                title_key = exact_title_key(row["title"])
+                if key and (key == title_key or (is_code and key == (
                     row["document_code"] or extract_document_metadata(row["title"]).document_code or ""
                 ).casefold())):
                     ids.append(row["source_id"])
+                elif key.startswith("hbw-") and re.sub(r"\(\d+\)$", "", title_key) == key:
+                    copies.append(row["source_id"])
+            if not ids:
+                ids = copies
             if not ids:
                 return []
             sql += " AND d.source_id IN (" + ",".join("?" for _ in ids) + ") ORDER BY d.title,d.source_id"
