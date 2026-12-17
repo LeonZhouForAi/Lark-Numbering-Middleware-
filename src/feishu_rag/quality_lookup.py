@@ -155,7 +155,9 @@ def quality_lookup(question, previous=()):
 
     if part and not tail:
         return part, "model", ""
-    if part and tail in {"QCP", "CP", "CONTROLPLAN", "控制计划"}:
+    if tail in {"QCP", "CONTROLPLAN", "控制计划"} or (part and tail == "CP"):
+        if not part and old_kind in {"model", "control"}:
+            part = old_part
         return part, "control", ""
     if (part or (old_part and old_kind == "model")) and re.fullmatch(
         r"(?:LCM段?)?电测(?:作业指导书|流程|作业步骤)?", tail

@@ -960,7 +960,7 @@ class RagService:
         if kind in {"drawing", "bom", "spec"}:
             label, terms = {
                 "drawing": ("受控图纸", ("图纸",)),
-                "bom": ("BOM", ("BOM",)),
+                "bom": ("BOM", ("BOM", "多阶材料用量清单")),
                 "spec": ("受控规格书或尺寸图", ("规格", "SPEC", "图纸")),
             }[kind]
             found = list(dict.fromkeys(title for term in terms for title in titles(term)))
@@ -968,6 +968,8 @@ class RagService:
                 return self._answer_fulltext(FulltextRequest(found[0]), scope, show_version=True)
             if found:
                 return text_if_current(list_titles(f"{part} {label}", found))
+            if kind == "bom":
+                return text_if_current(f"{part} BOM：未找到可访问的现行 BOM 或多阶材料用量清单。请提供该型号经批准的清单或飞书文件链接。", "missing")
             return text_if_current(f"{part} {detail or label}：知识库未找到可访问的现行{label}。需要该型号经批准的原件，不能用案例、工序指导书或抽检频次代替。", "missing")
         if kind == "precision":
             title, md = unique_source("控制计划")
@@ -1012,6 +1014,8 @@ class RagService:
             ]
             if revision != self.store.knowledge_revision():
                 continue
+            if not titles and not part and topic == "控制计划":
+                return RagAnswer("未找到可访问的现行控制计划，请提供型号或文件编号。", [], "missing")
             if not titles:
                 return RagAnswer(f"【待确认】未找到 {part} 匹配的现行资料。请核对料号或工序关键词。", [], "missing")
             if open_single and len(titles) == 1:

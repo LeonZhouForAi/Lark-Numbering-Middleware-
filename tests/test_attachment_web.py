@@ -1195,3 +1195,33 @@ def test_copy_number_does_not_hide_source_conflict_or_change_ordinary_questions(
     assert app[3].answer("搜索一下" + title).status == "ambiguous"
     assert app[3].answer_named_document(title + "的检验频率是多少？") is None
     assert app[3].answer_named_document(title + "(2)").text.endswith("(2)")
+
+
+@pytest.mark.parametrize("query", ["控制计划", "查询控制计划", "QCP", "Control Plan"])
+def test_control_topic_uses_only_visible_plan_without_llm(app, query):
+    _seed_named_control_plan_and_unrelated_attachment(app)
+    send(app, event("plans", text=query))
+    assert "同料号现行控制计划核验标记" in app[2].replies[-1][1]
+    assert app[1].calls == 0
+    assert app[3].answer(query, RetrievalScope(frozenset({"hidden"}))).status == "missing"
+
+
+def test_control_topic_disambiguates_and_respects_previous_model(app):
+    docs = []
+    for part in ("731024", "731025"):
+        title = f"HJR{part}D 控制计划"
+        docs.append(PreparedDocument(part, title, part, part, (Chunk(part, part, title, part),), markdown="正文" + part))
+    app[0].apply_document_snapshot(docs)
+    send(app, event("catalog", text="控制计划"))
+    assert "共 2 份" in app[2].replies[-1][1]
+    send(app, event("model", text="731025D"))
+    send(app, event("choose", text="控制计划"))
+    assert "正文731025" in app[2].replies[-1][1] and not app[1].calls
+
+
+def test_multilevel_bom_title_without_bom_acronym(app):
+    title = "HJR140025D 多阶材料用量清单"
+    app[0].apply_document_snapshot([PreparedDocument("bom", title, "bom", "hash",
+        (Chunk("bom", "bom", title, "材料明细"),), markdown="材料明细")])
+    assert "材料明细" in app[3].answer("BOM多阶材料用量清单140025D").text
+    assert app[3].answer("BOM多阶材料用量清单140026D").status == "missing"
