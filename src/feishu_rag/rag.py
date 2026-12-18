@@ -77,7 +77,7 @@ CAPABILITY_GUIDE = (
     "我会依据已收录资料回答，资料不足会说明，条件不清楚会请你补充。\n\n"
     "也可以先上传附件，再让我结合已有经验整理分析或资料草稿；附件仅用于你的本次任务，不自动入库。"
     "发送“附件怎么用”可查看格式、限制和清空方法。DWG暂不处理。\n"
-    "如果要写8D报告，在一条消息写入异常情况并加上“生成8D报告”，即可收到完整的 Word 草稿。要做汇报可发送“生成8D报告PPT：终检发现2件黑屏”。也可生成 RCA 或 FA 报告；发送“审核8D报告：报告原文”可获取逐项审核意见。"
+    "如果要写8D报告，在一条消息写入异常情况并加上“生成8D报告”，即可按公司模板生成 PPT 初稿。需要 Word 请发送“生成8D Word报告：终检发现2件黑屏”。也可生成 RCA 或 FA 报告；发送“审核8D报告：报告原文”可获取逐项审核意见。"
 )
 _CAPABILITY_QUERY_RE = re.compile(
     r"(?:请问|请|你好)?(?:你(?:都)?(?:能|可以|会)(?:做(?:些)?什么|干什么|干啥|帮我做什么)"
@@ -650,6 +650,10 @@ class RagService:
 
     def answer_document(self, request: ReportRequest, scope: RetrievalScope | None = None,
                         task: dict | None = None) -> RagAnswer:
+        from . import company_8d
+        company = company_8d.requested(request)
+        if company:
+            request = replace(request, pptx=True)
         if request.pptx and not (request.records or request.attachment):
             return RagAnswer("请附上已知现象，例如“生成8D报告PPT：终检发现2件黑屏”，或上传后发送“根据附件生成8D报告PPT”。", [], "ambiguous")
         if request.attachment and (not task or not task["materials"]):
@@ -696,9 +700,23 @@ class RagService:
             request = replace(request, records=records)
             if brief:
                 from .report_slides import render_quality_brief
-                document = render_quality_brief(request, evidence, materials, self.llm, self._unsafe_report_text)
+                try:
+                    document = render_quality_brief(request, evidence, materials, self.llm, self._unsafe_report_text)
+                    fallback = False
+                except DeepSeekError:
+                    if company:
+                        document = company_8d.render(request, materials, references=[e.label for e in evidence])
+                    elif request.eight_d and not request.pptx:
+                        document = render_eight_d(request, evidence, materials)
+                    else:
+                        raise
+                    fallback = True
                 format_name = "PowerPoint" if request.pptx else "Word"
                 notice = f"已生成可编辑的 {format_name} 初稿。请核对已知记录、建议验证方法和待补证据后再签发。"
+                if fallback:
+                    notice = "模型分析暂不可用。已整理可编辑的 8D 事实初稿，调查建议供参考，根因和效果待核实。"
+                    if company:
+                        notice += "完整输入见异常描述页备注。"
             elif request.quality_format and not request.eight_d:
                 if len(records) + sum(map(len, materials)) > 60000:
                     raise ReportIncomplete("材料超出单份报告的处理范围，请按主题拆分")

@@ -30,4 +30,4 @@ testpaths = ["tests"]
 addopts = "-q"
 
 [tool.setuptools.package-data]
-feishu_rag = ["report_skills/*/SKILL.md", "report_skills/*/LICENSE"]
+feishu_rag = ["company_8d.pptx", "report_skills/*/SKILL.md", "report_skills/*/LICENSE"]

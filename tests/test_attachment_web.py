@@ -1225,3 +1225,34 @@ def test_multilevel_bom_title_without_bom_acronym(app):
         (Chunk("bom", "bom", title, "材料明细"),), markdown="材料明细")])
     assert "材料明细" in app[3].answer("BOM多阶材料用量清单140025D").text
     assert app[3].answer("BOM多阶材料用量清单140026D").status == "missing"
+
+
+@pytest.mark.parametrize("label", ["生成8D报告", "生成8D报告，PPT模板", "生成8D报告PPT"])
+def test_company_8d_route_with_model_outage(app, tmp_path, monkeypatch, label):
+    from feishu_rag import company_8d
+    from feishu_rag.llm import DeepSeekError
+    from feishu_rag.report_document import parse_document_request
+
+    master = tmp_path / "master.pptx"
+    master.touch()
+    monkeypatch.setattr(company_8d, "MASTER", master)
+    query = "抽检32PCS，来料保护膜气泡6PCS，" + label
+    request = parse_document_request(query)
+    assert request.records == "抽检32PCS，来料保护膜气泡6PCS"
+    assert company_8d.requested(request)
+    with patch.object(app[1], "complete_json", side_effect=DeepSeekError("offline")), \
+            patch.object(company_8d, "render", return_value=b"redacted") as render:
+        answer = app[3].answer(query)
+    assert answer.pptx == b"redacted" and not answer.docx and "模型分析暂不可用" in answer.text
+    assert render.call_args.args[0].records == request.records
+    assert not company_8d.requested(parse_document_request("生成8D Word报告：发现黑屏"))
+    assert not company_8d.requested(parse_document_request("审核8D报告：检查正文"))
+
+
+def test_company_word_fallback_with_model_outage(app):
+    from feishu_rag.llm import DeepSeekError
+    app[1].model = "deepseek-v4-flash"
+    with patch.object(app[1], "complete_json", side_effect=DeepSeekError("offline")):
+        answer = app[3].answer("生成8D Word报告：终检发现2件黑屏")
+    assert answer.docx and not answer.pptx and "模型分析暂不可用" in answer.text
+    assert "终检发现2件黑屏" in parse_inline(answer.filename, answer.docx).text

@@ -14,3 +14,4 @@ documents/*
 handover-private/
 output/pdf/
 tmp/pdfs/
+/src/feishu_rag/company_8d.pptx

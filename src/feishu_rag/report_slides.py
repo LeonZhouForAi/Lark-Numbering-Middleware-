@@ -223,6 +223,9 @@ def render_quality_brief(request, evidence, materials, llm, is_unsafe):
         references[0] += "，指定的参考文件待核对"
     references.extend(e.label for e in evidence)
     if request.pptx:
+        from . import company_8d
+        if company_8d.requested(request):
+            return company_8d.render(request, materials, items, references)
         return _deck(request, pages, subject, lead, items, references)
     doc = _new_report(request.title)
     doc.add_paragraph(lead if materials else request.records)
