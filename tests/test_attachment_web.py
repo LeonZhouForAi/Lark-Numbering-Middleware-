@@ -1715,3 +1715,76 @@ def test_ppt_numbering_still_blocks_actual_addresses(app, tail):
         send(app, event("ppt", "file", filename="异常分析改善报告.pptx"))
     send(app, event("review", text="审核报告问题"))
     assert not app[1].calls and not app[2].files
+
+
+def _shopfloor(app):
+    for k, title, text in [
+        ("frame", "HBW-PZ-LCM-SIP-801 铝&铁框来料检验规范.md",
+         "## 第 1 页\n版本号: A1\n## 第 6 页\n无关内容\n螺纹孔检验 螺纹孔不良\n"
+         "1.螺纹孔生锈、堵塞、掉屑不接受\n2. 牙缝大且止规也可锁入不接受\n3.螺丝孔歪斜不接受\n目视 严重缺陷\n其他图示"),
+        ("fixture", "HBW-GC-LCM-SOP-862 731024D FOB邦定阻抗量测作业指导书A0.md",
+         "## 阻抗量测\n| 步骤1 | 步骤2 |\n| 放入治具 | 检查判定灯 |\n"
+         "| 6.重点管理\\n6.4.IPQC需要首件确认。 | 9.异常反馈\\n9.1.异常通知当线管理人员。 |\n"
+         "## 其他工序\n| 步骤1 |\n| 禁止混入其他工序 |"),
+        ("strip", "HBW-PZ-LCM-SIP-867 灯条组件来料检验规范.md",
+         "## 第 1 页\n版本号: A2\n## 第 4 页\n5.4抽样计划及允收水准\n"
+         "5.4.1 抽样方案：按现行文件普通Ⅱ级抽样；\n5.4.3 严重缺陷(MA)：AQL=0.25；\n"
+         "5.6检验项目及标准\n序号 项目 标准 检验方法 缺陷种类\n"
+         "1 锡膏检查\n1.锡膏偏移焊盘≤0.11mm可接受。\n2 贴片外观\n1.贴反不接受。\n"
+         "3\nFPC外形尺寸\n1.依图纸核对。\n## 第 5 页\n4 焊盘推力测试\n1.某支架规格，推力≧\n1.1kgf可接受。\n"
+         "6.参考或支持性文件\n99 禁止把附录拼进判据\n"),
+    ]:
+        app[0].apply_document_snapshot([PreparedDocument(k, title, k, k, (Chunk(k, k, title, text),),
+                                                          "quality", markdown=text)])
+
+
+@pytest.mark.parametrize(("query", "terms"), [
+    ("螺丝孔", ("SIP-801", "第6页", "生锈", "止规", "歪斜", "严重缺陷", "A1")),
+    ("铝铁框来料检验中，螺丝孔如何判定？", ("SIP-801", "严重缺陷")),
+    ("阻抗量测治具", ("SOP-862", "731024D", "放入治具", "IPQC", "异常通知")),
+    ("731024 FOB邦定阻抗量测治具的操作步骤有哪些？", ("SOP-862", "检查判定灯")),
+    ("灯条", ("SIP-867", "A2", "0.25", "0.11mm", "贴反", "FPC外形尺寸", "某支架规格", "1.1kgf")),
+])
+def test_short_quality_terms_use_current_scoped_evidence(app, query, terms):
+    _shopfloor(app)
+    send(app, event("keyword", text=query))
+    result = app[2].replies[-1][1]
+    assert all(term in result for term in terms), result
+    assert "禁止" not in result and "其他图示" not in result and "无关内容" not in result
+    send(app, event("source", text="原文"))
+    assert terms[0] in app[2].replies[-1][1] and not app[1].calls
+
+
+def test_shopfloor_private_scope_and_wrong_part(app):
+    _shopfloor(app)
+    assert "放入治具" not in app[3].answer("731025阻抗量测治具").text
+    for q in ("螺纹孔", "阻抗量测治具"):
+        assert app[3].answer(q, RetrievalScope(frozenset({"elsewhere"}))).status == "missing"
+    assert not app[0].quality_context("other-user", "chat-a")
+
+
+def test_sip_version_mismatch_never_silently_promotes_a_header(app):
+    t = "HBW-PZ-LCM-SIP-876 灯条组件来料检验规范.md"
+    md = "版本号: A0\n## 第 4 页\n1 规格 不可信的标准值。"
+    app[0].apply_document_snapshot([PreparedDocument("v", t, "v", "v", (Chunk("v","v",t,md),),
+                                                        "quality", document_version="A1", markdown=md)])
+    assert "版本不一致" in app[3].answer("灯条").text
+    assert "版本冲突" in app[3].answer("SIP清单").text
+    assert "版本冲突" in app[3].answer("SIP-876").text
+
+
+def test_numbered_inspection_table_keeps_threshold_conditions_and_ignores_partial_clauses():
+    from feishu_rag.quality_lookup import inspection_overview
+
+    source = {"第4页": "5.4.3 严重缺陷(MA)：AQL=0.15；\n序号 项目 标准 检验方法 缺陷种类\n"
+                       "1 印刷\n1.偏移量≤0.21mm可接受。\n2 贴片\n1.不允许漏贴，漏贴不接受。\n"
+                       "3 线材\n（整板）\n1.检查外观，凹陷不接受。\n4 焊接\n"
+                       "1.当标称厚度为0.32mm时，实测≥0.46mm不接受；\n当标称厚度为0.40mm时，实测≥0.62mm不接受。"
+                       "（注：图纸有要求的以图纸为准）\n",
+              "第5页": "5 电测\n1.低电流下不亮不接受。\n下一条不完整的说明\n目视 MA\n6.参考资料\n8 材料 其他附件不接受。\n"}
+    summary, cited = inspection_overview(source)
+    assert cited == set(source) and all(x in summary for x in ("AQL=0.15", "0.21mm", "线材（整板）",
+                                                               "0.32mm", "≥0.46mm", "≥0.62mm", "图纸为准"))
+    assert "下一条" not in summary and "其他附件" not in summary
+    assert inspection_overview({"正文": "1 贴片\n1.缺陷不接受。"}) == ("", set())
+    assert inspection_overview({"第4页": source["第4页"].replace("4 焊接", "2 焊接")}) == ("", set())

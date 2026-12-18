@@ -186,6 +186,17 @@ def quality_lookup(question, previous=()):
     if catalog == "PFMEA":
         return part or prior_model, "pfmea", ""
 
+    if old_kind in {"fixture", "screw"} and q in {"原文", "全文"}:
+        return old_part, old_kind, "原文"
+    if old_kind == "fixture" and q in {*_INSTRUCTION_SECTIONS, "重点管理", "操作步骤"}:
+        return old_part, "fixture", q.replace("操作步骤", "作业步骤")
+    if re.fullmatch(r"(?:FOB(?:绑定|邦定)?)?阻抗(?:量测|测量)治具(?:的?(?:作业步骤|操作步骤|异常反馈|注意事项|判定标准|怎么操作))?", tail):
+        section = next((k for k in _INSTRUCTION_SECTIONS if k in tail.replace("操作步骤", "作业步骤")), "")
+        return part or prior_model, "fixture", section
+    if not part and re.fullmatch(r"(?:铝&?铁框|铝框|铁框)?(?:来料检验中?,?)?(?:螺丝孔|螺纹孔)"
+                                 r"(?:的?(?:检验|判定|如何判定|怎么检验|要求|标准|检验标准|不良))?", tail):
+        return "", "screw", ""
+
     if part and not tail:
         return part, "model", ""
     if tail in {"QCP", "CONTROLPLAN", "控制计划"} or (part and tail == "CP"):
@@ -304,12 +315,13 @@ def instruction_sections(markdown, sheet_name):
             indexes = []
         for cell in cells:
             heading, _, text = cell.partition("\n")
-            for label, marker in (("注意事项", "注意事项"), ("点检记录", "点检项目"), ("异常反馈", "异常反馈")):
-                if marker in heading and text.strip():
+            for label, marker in (("重点管理", "重点管理"), ("注意事项", "注意事项"), ("点检记录", "点检项目"), ("异常反馈", "异常反馈")):
+                if marker in heading and text.strip() and (label != "重点管理" or sheet_name == "阻抗量测"):
                     # Preserve work-instruction numbering without rendering dotted
                     # clause prefixes as hostnames in the reply.
-                    clauses = re.sub(r"(?m)^([789]\.\d+)\.?[ \t]*(?=[\u4e00-\u9fff])", r"第\1条 ", text.strip())
-                    sections[label].append(clauses)
+                    text = re.sub(r"\n[ \t\u00a0]+(?![ \t\u00a0\d])", "", text)
+                    clauses = re.sub(r"(?m)^([6789]\.\d+)\.?[ \t]*(?=[\u4e00-\u9fff]|IPQC)", r"第\1条 ", text.strip())
+                    sections.setdefault(label, []).append(clauses)
     return {label: list(dict.fromkeys(values)) for label, values in sections.items()}
 
 
@@ -385,3 +397,90 @@ def prism_summary(markdown):
     if timing:
         result.append(timing[0])
     return "\n".join(result)
+
+
+def screw_criteria(markdown):
+    """Only extract a bounded inspection table ending in a method and severity."""
+    matches = re.findall(r"(?ms)^(?:螺丝孔|螺纹孔)检验[ \t]+(?:螺丝孔|螺纹孔)不良[ \t]*\n"
+                         r"((?:(?!^##).){1,500}?)^(目视|实测)[ \t]+(严重缺陷|次要缺陷|致命缺陷|MA|MI|CR)[ \t]*$",
+                         markdown)
+    if len(matches) != 1:
+        return ""
+    body, method, severity = matches[0]
+    numbers = re.findall(r"(?m)^(\d+)[.、]", body)
+    if not numbers or numbers != [str(i) for i in range(1, len(numbers)+1)]:
+        return ""
+    prefix = markdown[:markdown.index(body)]
+    pages = re.findall(r"(?m)^## 第\s*(\d+)\s*页", prefix)
+    location = "第" + pages[-1] + "页 · " if pages else ""
+    lines = re.sub(r"(?m)^(\d+)[.、]\s*", r"\1、", body.strip()).replace("\n，", "，")
+    return f"{location}{method} · {severity}\n{lines}"
+
+
+def inspection_overview(pages):
+    """Extract labelled rows only from the numbered SIP inspection-table layout."""
+    rows = []
+    cited = set()
+    sampling = []
+    started = False
+    current = None
+    for page, body in pages.items():
+        if not started:
+            sampling_lines = re.findall(r"(?m)^5\.4\.\d+[ \t]+([^\n]{1,95})$", body)
+            if sampling_lines:
+                sampling.extend(sampling_lines)
+                cited.add(page)
+            heading = re.search(r"序号\s+项目\s+标准\s+检验方法\s+缺陷种类", body)
+            if not heading:
+                continue
+            started = True
+            body = body[heading.end():]
+        # Keep each complete clause attached to its own section, including wrapped conditions.
+        stop = re.search(r"(?m)^(?:6[.、]\s*参考|7[.、]\s*使用表单)", body)
+        if stop:
+            body = body[:stop.start()]
+        body = re.sub(r"(?m)^(\d{1,2})\s*\n(?=[A-Z\u4e00-\u9fff])", r"\1 ", body)
+        for line in body.splitlines():
+            line = line.strip()
+            if not line or "文件名称 文件编号" in line or "HBW-" in line or "禁止未经授权" in line:
+                continue
+            match = re.fullmatch(r"(\d{1,2})[ \t]+([A-Z\u4e00-\u9fff]{2,12})(?:[ \t]+(.*))?", line)
+            if match:
+                current = []
+                rows.append((int(match[1]), match[2], current))
+                line = match[3] or ""
+            if current is not None and line:
+                cited.add(page)
+                current.append(line)
+        if stop:
+            break
+    if not 4 <= len(rows) <= 20 or [n for n, _, _ in rows] != sorted({n for n, _, _ in rows}):
+        return "", set()
+    lines = ["检验项目：" + "、".join(name for _, name, _ in rows)]
+    if sampling:
+        lines.append(" ".join(sampling))
+    for _, name, body in rows:
+        if body and re.fullmatch(r"[（(][^()（）]{1,16}[）)]", body[0]):
+            name += body[0]
+        clauses = re.split(r"(?m)^\d+[ \t]*[.、](?!\d)", "\n".join(body))
+        complete = []
+        for clause in clauses:
+            text = re.sub(r"(?<=[A-Z])\n(?=[A-Z])", " ", clause.strip())
+            text = re.sub(r"\n[ \t]*", "", text)
+            text = re.sub(r"(?:目视|实测)\s*(?:MA|MI|CR|严重缺陷|次要缺陷)$", "", text).strip()
+            text = re.sub(r"不\s*接\s*受", "不接受", text)
+            text = re.sub(r"(?<=[。；])公式[：:].*", "", text)
+            # Do not complete an unfinished next sentence at the end of a converted row.
+            if not re.search(r"[。；;.]$|接受$|不合格$|图纸为准[）)]?$", text) and "。" in text:
+                text = text[:text.rfind("。") + 1]
+            if not 4 <= len(text) <= 220 or not re.search(r"接受|不合格|按图纸|依图纸|图纸为准|符合|依样品|MAX-MIN", text):
+                continue
+            if not re.search(r"[。；;.]$|接受$|不合格$|图纸为准[）)]?$", text):
+                continue
+            complete.append(re.sub(r"(?<=[\u3400-\u9fff])\.(?=（|$)", "。", text))
+        if complete:
+            lines.append(f"• {name}：" + " ".join(complete))
+    text = "\n".join(lines)
+    if len(lines) < 5 or len(text) > 1600:
+        return "", set()
+    return text + "\n以上为条款摘录，回复“原文”核对整表和适用条件。", cited

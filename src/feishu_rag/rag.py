@@ -18,7 +18,7 @@ from .fulltext import (
 from .models import RetrievalScope, SearchResult
 from .quality_lookup import (
     control_preview, control_values, document_version, failure_mode_topics, five_why_summary, incoming_lookup,
-    incoming_materials, inspection_limits, instruction_sections, prism_summary,
+    incoming_materials, inspection_limits, inspection_overview, instruction_sections, prism_summary, screw_criteria,
     material_pages, quality_lookup, sampling_context,
 )
 from .llm import DeepSeekError
@@ -824,6 +824,11 @@ class RagService:
             content = "\n".join([*warnings, text])
             return RagAnswer(f"{content}\n\n依据：{label}", [], knowledge_revision=revision)
 
+        if field in {"", "检验项目"} and not limits and not warnings:
+            summary, cited = inspection_overview(source)
+            if summary and not self._unsafe_report_text(summary):
+                return render(summary, cited)
+
         if limits:
             fallback = render("以下为可核对的部分检验条款，其余项目请回复“原文”查看。", set())
         else:
@@ -929,9 +934,38 @@ class RagService:
 
         def render_instruction(sections):
             return "\n\n".join(
-                f"**{label}**\n" + ("\n".join(f"- {v}" for v in values) if values else "本页未提取到可核实内容。")
+                f"【{label}】\n" + ("\n".join(f"- {v}" for v in values) if values else "本页未提取到可核实内容。")
                 for label, values in sections.items()
             )
+
+        if kind in {"screw", "fixture"}:
+            if kind == "screw":
+                candidates = [t for t in titles("来料检验") if re.search("铝&?铁框|铝框|铁框", t)]
+                topic = "螺纹孔检验"
+            else:
+                candidates = [t for t in titles("阻抗量测") if "作业指导书" in t]
+                topic = "阻抗量测治具"
+            if not candidates:
+                return text_if_current(f"未找到当前可访问的 {part} {topic} 受控文件。", "missing")
+            if len(candidates) > 1:
+                return text_if_current(list_titles(f"{topic}：请按适用文件选择", candidates), "ambiguous")
+            title = candidates[0]
+            row = self._catalog_row(title, scope)
+            if detail == "原文" or not row or not row["markdown"]:
+                return self._answer_fulltext(FulltextRequest(title), scope, show_version=True, exact_only=True)
+            if kind == "screw":
+                body = screw_criteria(row["markdown"])
+                topic = "铝铁框来料 · 螺丝孔（螺纹孔）"
+            else:
+                sections = instruction_sections(row["markdown"], "阻抗量测")
+                if detail:
+                    sections = {detail: sections.get(detail, [])}
+                body = render_instruction({k: sections[k] for k in ("作业步骤", "重点管理", "注意事项", "点检记录", "异常反馈")
+                                           if sections.get(k)})
+                topic = f"阻抗量测治具 · {' '.join(title.removesuffix('.md').split())}"
+            if not body:
+                return self._answer_fulltext(FulltextRequest(title), scope, show_version=True, exact_only=True)
+            return controlled_text(topic, body + "\n\n仅适用于所列文件范围。回复“原文”可核对完整说明。", title)
 
         if kind in {"failure_modes", "prism"}:
             term = "功能性不良" if kind == "failure_modes" else "棱镜复盘法_解读版"
