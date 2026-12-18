@@ -1996,6 +1996,8 @@ def test_company_8d_advice_timeout_delivers_one_fact_draft_and_no_model_claim(ap
     assert not items and "32PCS&6pcs" in req.records and "18.8%" in req.records
     answer = app[2].replies[-1][1]
     assert "30 秒" in answer and "事实初稿" in answer and "模型建议" in answer
+    for topic in ("发生原因验证", "流出原因核查", "效果验证", "标准化", "结案评审"):
+        assert topic in answer and any(topic in line for line in refs)
 
 
 @pytest.mark.parametrize("q", [
@@ -2075,3 +2077,17 @@ def test_download_phrases_cannot_silently_downgrade_to_conversion(app):
     for q in ("请下载731024D的BOM", "把731024D的BOM原始Excel发给我", "731024D BOM原件发给我"):
         reply = app[3].answer(q)
         assert "原件" in reply.text and "表格副本" not in reply.text and reply.status == "missing"
+
+
+def test_company_marks_only_missing_advice_and_keeps_valid_items(app, company_bubble):
+    from feishu_rag import company_8d
+
+    response = _brief(quote="来料保护膜气泡6PCS")
+    del response["items"]["D6"]
+    with patch.object(app[1], "complete_json", return_value=response), \
+            patch.object(company_8d, "render", return_value=b"draft") as render:
+        answer = app[3].answer(company_bubble + "生成8D报告")
+    _, _, items, notes = render.call_args.args
+    assert len(items) == 4 and "D6" not in items
+    assert "D6 效果验证" in answer.text and "D7 标准化" not in answer.text
+    assert "D6 效果验证" in notes[-1] and "D7 标准化" not in notes[-1]

@@ -35,6 +35,16 @@ _ADVICE = {
 }
 
 
+_ANALYSIS_NAMES = {
+    "D4a": "D4 发生原因验证", "D4b": "D4 流出原因核查", "D6": "D6 效果验证",
+    "D7": "D7 标准化", "D8": "D8 结案评审",
+}
+
+
+def _unfinished(items):
+    return [_ANALYSIS_NAMES[key] for key in _ADVICE if key not in (items or {})]
+
+
 def _checked_advice(response, raw, is_unsafe):
     items = response.get("items") if isinstance(response, dict) else None
     if isinstance(items, list):
@@ -96,11 +106,13 @@ def draft(request, evidence, materials, llm, is_unsafe):
     if request.missing_basis:
         refs[0] += "，指定的参考文件待核对"
     refs.extend(e.label for e in evidence)
-    missing = [k for k in _ADVICE if k not in items]
-    if not items:
-        notice = reason + "，已按公司模板生成 8D 事实初稿。完整输入见异常描述页备注。"
-    elif missing:
-        notice = "已生成公司版 8D 初稿。" + "、".join(missing) + " 的建议未通过核对，已改用模板提示。"
+    missing = _unfinished(items)
+    if missing:
+        notice = (reason + "，已按公司模板生成 8D 事实初稿。" if not items
+                  else "已生成公司版 8D 初稿，部分建议未通过核对。")
+        gaps = "未完成的分析建议包括" + "、".join(missing) + "。"
+        refs.append(gaps)
+        notice += gaps + "对应段落保留模板核对提示，完整输入见异常描述页备注。"
     else:
         notice = "已生成可编辑的公司版 8D 初稿。"
     return render(request, materials, items, refs), notice + "请复核调查建议、根因和验证结果。"
@@ -205,6 +217,13 @@ def render(request, materials, items=None, references=()):
     deck.core_properties.title = title
     for y, label in enumerate(("待填写", "待审核", "待批准", "待填写")):
         _write(tables[0][0].cell(y, 1).text_frame, label, 14, WHITE)
+    # Keep gaps visible inside the file, including when the chat reply is forwarded separately.
+    missing = _unfinished(items)
+    if missing:
+        _text(slides[1], 9.34, 1.69, 3.72, .53, "未完成的分析建议", 18, "9A2525", True)
+        for i, item in enumerate(missing):
+            _text(slides[1], 9.34, 2.35 + i * .47, 3.72, .42, item, 15, NAVY)
+        _text(slides[1], 9.34, 4.96, 3.72, .94, "对应段落保留核对提示，\n请责任工程师补充并确认。", 13, NAVY)
     overview, photo = tables[2]
     batch = field("批次", "批次号", "批号", default=field("生产批次"))
     quantity = field("检验数&不良数", "抽检数/不良数", default="")
