@@ -200,6 +200,7 @@ class RagAnswer:
     report_task_id: str = ""
     report_task_revision: int | None = None
     lesson_image: bytes | None = None
+    case_token: str = ""
 
 
 @dataclass(frozen=True)

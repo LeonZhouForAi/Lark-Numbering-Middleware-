@@ -5,7 +5,7 @@ import re
 
 REPORT_HELP = (
     "可以根据你直接输入的异常情况生成可编辑的 8D 报告草稿，无需上传附件。"
-    "请在同一条消息写明现象、发现环节和已知数据，再加「生成8D报告」。默认使用公司 PPT 模板，需要 Word 请写「生成8D Word报告」。"
+    "可以先发送机型、批次、不良现象等带字段名的记录，再回复「生成8D报告」。也可合并发送。默认使用公司 PPT 模板，需要 Word 请写「生成8D Word报告」。"
     "缺项标为待补充，根因和效果未确认则待验证，草稿需人工核对。\n"
     "也可以问我公司已收录的财务、采购、行政人事、品质和 IE 制度与标准；"
     "需要用已有文件分析时，发送「附件怎么用」。"
@@ -64,6 +64,17 @@ def parse_report_request(question: str) -> tuple[str, str] | None:
 
 def references_attachment(text: str) -> bool:
     return any(not reference["excluded"] for reference in _ATTACHMENT_REFERENCE.finditer(text))
+
+
+def investigation_input(text):
+    """Only explicit field/value investigation records start a private follow-up."""
+    if re.search(r"[?？]|请问|如何|查询|怎么|是否需要|不要生成|无需生成", text):
+        return False
+    labels = re.findall(
+        r"(?:^|[\n；;，,●•])\s*(?:[-*●•]\s*)?"
+        r"(不良现象|异常现象|异常描述|失效现象|机型|型号|产品型号|批次号?|料号|物料名称|供应商|"
+        r"到料数|检验数&不良数|抽检数|不良数|不良率|发生日期|检出工序)\s*[:：]\s*(?=\S)", text)
+    return len(set(labels)) >= 2 and bool(set(labels) & {"不良现象", "异常现象", "异常描述", "失效现象"})
 
 
 def report_fields(record: str) -> list[tuple[str, str]]:

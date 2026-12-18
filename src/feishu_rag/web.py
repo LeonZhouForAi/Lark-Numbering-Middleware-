@@ -19,7 +19,7 @@ from .llm import DeepSeekClient
 from .quality_lookup import quality_lookup
 from .quality_learning import STEPS, study_answer, study_request
 from .rag import RagAnswer, RagService, UPDATING_ANSWER, is_knowledge_document_lookup
-from .report_draft import parse_report_request
+from .report_draft import investigation_input, parse_report_request
 from .report_document import attachment_review_request, parse_document_request
 from .retry import RetryPolicy
 from .store import IndexStore
@@ -48,6 +48,9 @@ ATTACHMENT_HELP = (
 
 
 def _fulltext_is_current(answer: Any, store: Any, workspace=None, actor=None, chat=None) -> bool:
+    case_token = getattr(answer, "case_token", "")
+    if case_token and not (workspace and workspace.pending_case(actor, chat, case_token)):
+        return False
     if getattr(answer, "docx", None) is not None or getattr(answer, "pptx", None) is not None:
         revision = getattr(answer, "knowledge_revision", None)
         report_task = getattr(answer, "report_task_id", "")
@@ -199,6 +202,41 @@ def _actor_id(event: dict[str, Any]) -> str | None:
     return None
 
 
+def _case_input(workspace, actor, chat, token, question, rag):
+    if rag._unsafe_report_text(question) or any(len(set(re.findall(
+            rf"(?:^|[●•，,；;\n])\s*(?:{label})\s*[:：]\s*([^●•，,；;\n]+)", question))) > 1
+            for label in ("机型|型号|产品型号", "料号", "批次号?")):
+        workspace.drop_case(actor, chat, token)
+        workspace.store.remember_quality_context(actor, chat, None)
+        return RagAnswer("未暂存。请移除凭据或外链，不同型号或批次请分开发送。", [], "ambiguous")
+    token, count = workspace.stage_case(actor, chat, token, question)
+    workspace.store.remember_quality_context(actor, chat, ("", "report_case", token))
+    preview = re.search(r"(?:不良现象|异常现象|异常描述|失效现象)\s*[:：]\s*([^●•；;\n]{1,50})", question)
+    summary = "（" + preview[1].strip().replace("<", "＜") + "）" if preview else ""
+    if count == 1:
+        text = (f"已收到 1 份异常记录{summary}，仅限你在本聊天临时使用，最多保留15分钟。"
+                "直接回复“生成8D报告”即可生成公司版 PPT，也可回复“生成8D Word报告”。"
+                "切换话题或发送“清空附件”可结束暂存。")
+    elif count:
+        text = f"当前按接收顺序有 {count} 份异常记录，未合并。请回复“生成8D报告，选1”或指定其他序号。"
+    else:
+        text = "已有 3 份异常记录，本条未保存。请先指定序号，或将新记录和生成指令合并发送。"
+    return RagAnswer(text, [], case_token=token)
+
+
+def _case_report(workspace, actor, chat, token, document, rag):
+    records = workspace.pending_case(actor, chat, token)
+    if not records:
+        return RagAnswer("没有可用的暂存记录，请重新发送本次异常情况。", [], "ambiguous")
+    if not document.records and len(records) > 1:
+        return RagAnswer(f"本次有 {len(records)}份异常记录，请按接收顺序选择，例如“生成8D报告，选2”。生成后本组暂存结束。", [], "ambiguous")
+    index = int(document.records[1:]) if document.records else 1
+    if not 1 <= index <= len(records):
+        return RagAnswer(f"仅有 {len(records)} 份记录，请核对序号。", [], "ambiguous")
+    request = replace(document, records=records[index-1])
+    return replace(rag.answer_document(request), case_token=token)
+
+
 def handle_event(
     payload: dict[str, Any],
     rag: RagService,
@@ -322,21 +360,37 @@ def handle_event(
             quality = None
             study = None
             use_attachment = False
+            staging = following = False
+            token = ""
             if valid_question and actor_id and isinstance(chat_id, str) and chat_id.strip() and isinstance(store, IndexStore):
                 previous = store.quality_context(actor_id, chat_id)
                 study = study_request(question, previous) if attachment is None else None
                 use_attachment = wants_attachment(question, previous)
+                token = previous[2] if previous and previous[1] == "report_case" else ""
+                staging = (not document and not use_attachment and not study and investigation_input(question))
+                following = (document and document.eight_d and not document.attachment
+                             and ((token and not document.records) or re.fullmatch(r"选\d{1,3}", document.records)))
+                if token and not (staging or following):
+                    AttachmentWorkspace(store).drop_case(actor_id, chat_id, token)
+                    store.remember_quality_context(actor_id, chat_id, None)
+                    previous = ()
                 if study is not None:
                     store.remember_quality_context(actor_id, chat_id, ("", "learning", str(study.day)) if 0 <= study.day <= len(STEPS) else previous)
                 elif question in ATTACHMENT_CONTROLS:
                     store.remember_quality_context(actor_id, chat_id, None)
                 elif use_attachment or (document and document.attachment):
                     store.remember_quality_context(actor_id, chat_id, ("", "attachment", ""))
-                else:
+                elif not staging and not following:
                     quality = rag.lookup_topic(question, previous) if isinstance(rag, RagService) else quality_lookup(question, previous)
                     if quality or previous:
                         store.remember_quality_context(actor_id, chat_id, quality)
-            if study is not None:
+            if staging or following:
+                workspace = AttachmentWorkspace(store)
+                if staging:
+                    answer = _case_input(workspace, actor_id, chat_id, token, question, rag)
+                else:
+                    answer = _case_report(workspace, actor_id, chat_id, token, document, rag)
+            elif study is not None:
                 answer = study_answer(rag, study)
             elif question == "附件怎么用":
                 answer = RagAnswer(ATTACHMENT_HELP, [])
@@ -425,6 +479,9 @@ def handle_event(
     try:
         if not _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
             file_key, image_key, answer_text = None, None, UPDATING_ANSWER
+        if file_key is not None and report_file and answer.case_token:
+            if not workspace.drop_case(actor_id, chat_id, answer.case_token):
+                file_key, answer_text = None, UPDATING_ANSWER
         if file_key is not None and report_file and answer.report_task_id:
             updated = workspace.finish_word_report(actor_id, chat_id, answer.report_task_id, answer.report_task_revision)
             if updated is None or not _fulltext_is_current(

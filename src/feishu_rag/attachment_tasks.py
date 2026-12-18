@@ -145,6 +145,11 @@ class AttachmentWorkspace:
                 "review_id TEXT NOT NULL DEFAULT '',prompt TEXT NOT NULL DEFAULT '',"
                 "noticed INTEGER NOT NULL DEFAULT 0,ready_revision INTEGER)"
             )
+            self.connection.execute(
+                "CREATE TABLE IF NOT EXISTS task_private.pending_report_cases ("
+                "owner_hash TEXT NOT NULL,chat_hash TEXT NOT NULL,token TEXT NOT NULL,"
+                "records TEXT NOT NULL,expires_at REAL NOT NULL,PRIMARY KEY(owner_hash,chat_hash))"
+            )
             self._cleanup()
 
     @staticmethod
@@ -154,6 +159,7 @@ class AttachmentWorkspace:
         return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
     def _cleanup(self):
+        self.connection.execute("DELETE FROM task_private.pending_report_cases WHERE expires_at<=?", (self.clock(),))
         self.connection.execute("DELETE FROM task_private.attachment_tasks WHERE expires_at<=?", (self.clock(),))
 
     @contextmanager
@@ -168,6 +174,41 @@ class AttachmentWorkspace:
             with self.connection:
                 self._cleanup()
             raise
+
+    def pending_case(self, owner, chat, token):
+        if not token:
+            return []
+        row = self.connection.execute(
+            "SELECT records FROM task_private.pending_report_cases "
+            "WHERE owner_hash=? AND chat_hash=? AND token=? AND expires_at>?",
+            (self._hash(owner), self._hash(chat), token, self.clock()),
+        ).fetchone()
+        return json.loads(row[0]) if row else []
+
+    def stage_case(self, owner, chat, previous_token, text):
+        """Keep raw investigation data out of the index and the shared FAQ."""
+        with self._transaction():
+            records = self.pending_case(owner, chat, previous_token)
+            token = uuid.uuid4().hex
+            if text not in records:
+                if len(records) >= 3:
+                    return previous_token, 0
+                records.append(text)
+            self.connection.execute(
+                "INSERT INTO task_private.pending_report_cases VALUES(?,?,?,?,?) "
+                "ON CONFLICT(owner_hash,chat_hash) DO UPDATE SET token=excluded.token, records=excluded.records, "
+                "expires_at=CASE WHEN token=? THEN expires_at ELSE excluded.expires_at END",
+                (self._hash(owner), self._hash(chat), token, json.dumps(records, ensure_ascii=False),
+                 self.clock() + min(900, self.ttl_seconds), previous_token),
+            )
+            return token, len(records)
+
+    def drop_case(self, owner, chat, token):
+        with self._transaction():
+            return self.connection.execute(
+                "DELETE FROM task_private.pending_report_cases WHERE owner_hash=? AND chat_hash=? AND token=?",
+                (self._hash(owner), self._hash(chat), token),
+            ).rowcount == 1
 
     def _current(self, owner, chat):
         return self.connection.execute(
@@ -211,6 +252,10 @@ class AttachmentWorkspace:
     def begin_upload(self, owner, chat, *, ppt_upload_id=None):
         """Reserve the task identity before downloading or parsing an upload."""
         with self._transaction():
+            self.connection.execute(
+                "DELETE FROM task_private.pending_report_cases WHERE owner_hash=? AND chat_hash=?",
+                (self._hash(owner), self._hash(chat)),
+            )
             row = self._current(owner, chat)
             if row is None or row["state"] != "collecting":
                 if row:
@@ -269,6 +314,10 @@ class AttachmentWorkspace:
 
     def clear(self, owner, chat):
         with self._transaction():
+            self.connection.execute(
+                "DELETE FROM task_private.pending_report_cases WHERE owner_hash=? AND chat_hash=?",
+                (self._hash(owner), self._hash(chat)),
+            )
             return self.connection.execute(
                 "DELETE FROM task_private.attachment_tasks WHERE owner_hash=? AND chat_hash=?",
                 (self._hash(owner), self._hash(chat)),

@@ -1447,3 +1447,67 @@ def test_review_can_ground_model_line_ranges(app, source):
     with patch.object(app[1], "complete_json", return_value=reply):
         send(app, event("invalid", text="审核附件中的8D报告"))
     assert len(app[2].files) == 1 and "未匹配原文" in app[2].replies[-1][1]
+
+
+_CASE_A = "●机型：样品甲\n●到料数：701PCS\n●检验数&不良数：32PCS&6pcs\n●不良现象：来料保护膜气泡6PCS"
+_CASE_B = "机型：样品乙\n批次：乙批\n不良现象：终检发现2件黑屏"
+
+
+def test_private_records_then_8d_keeps_identity_and_not_old_file(app):
+    send(app, event("old", "file"))
+    send(app, event("text-only", text=_CASE_A))
+    assert "15分钟" in app[2].replies[-1][1] and "气泡6PCS" in app[2].replies[-1][1] and not app[1].calls
+    assert "样品甲" not in "\n".join(app[0].connection.iterdump())
+    for other in [dict(owner="user-b"), dict(chat="chat-b")]:
+        send(app, event("cross" + str(other), text="生成8D报告", **other))
+        assert not app[2].files
+    send(app, event("next", text="生成8D报告"))
+    body = report_text(report_doc(app[2]))
+    assert "样品甲" in body and "气泡6PCS" in body and "待复测异常" not in body
+    send(app, event("no-reuse", text="生成8D报告"))
+    assert len(app[2].files) == 1
+    assert AttachmentWorkspace(app[0]).active("user-a", "chat-a")["file_count"] == 1
+
+
+def test_separate_cases_require_choice_and_no_duplicate_inputs(app):
+    for i, text in enumerate((_CASE_A, _CASE_B, _CASE_A)):
+        send(app, event(str(i), text=text))
+    send(app, event("ambiguous", text="生成8D报告"))
+    assert not app[2].files and "2份" in app[2].replies[-1][1]
+    send(app, event("choose-b", text="生成8D报告，选2"))
+    body = report_text(report_doc(app[2]))
+    assert "样品乙" in body and "样品甲" not in body
+
+
+@pytest.mark.parametrize("action", ["清空附件", "新任务", "140025", "expired", "upload", "unsafe"])
+def test_previous_case_not_available_after_switch_or_expiry(app, action):
+    send(app, event("record", text=_CASE_A))
+    if action == "expired":
+        with app[0].connection:
+            app[0].connection.execute("UPDATE task_private.pending_report_cases SET expires_at=0")
+    elif action == "upload":
+        send(app, event("switch", "file"))
+    elif action == "unsafe":
+        send(app, event("switch", text=_CASE_B + "\n外链：https://example.com"))
+    else:
+        send(app, event("switch", text=action))
+    send(app, event("ask", text="生成8D报告"))
+    assert not app[2].files and not app[1].calls
+
+
+def test_pending_case_can_be_revoked_during_delivery(app):
+    send(app, event("case", text=_CASE_A))
+    app[2].on_upload = lambda: send(app, event("cancel", text="结束本次任务"))
+    send(app, event("use", text="生成8D报告"))
+    assert app[2].files and ("use", "file-output") not in app[2].replies
+
+
+def test_pending_case_never_overrides_explicit_or_combines_multiple_cases(app):
+    send(app, event("first", text=_CASE_A))
+    send(app, event("different", text=_CASE_B + "\n生成8D报告"))
+    body = report_text(report_doc(app[2]))
+    assert "样品甲" not in body and "样品乙" in body
+    send(app, event("many", text=_CASE_A + "\n" + _CASE_B))
+    assert "分开" in app[2].replies[-1][1]
+    send(app, event("ask-again", text="生成8D报告"))
+    assert len(app[2].files) == 1
