@@ -142,7 +142,22 @@ def quality_lookup(question, previous=()):
         return "", "five_why", ""
     if previous and previous[1] == "five_why" and q in {"原文", "全文", "标准流程", "基本原则"}:
         return "", "five_why", q
-    parts = quality_part_numbers(question)
+    if previous and previous[1] in {"prism", "failure_modes"} and q in {"全文", "原文"}:
+        return "", previous[1], q
+    if re.fullmatch(r"(?:请问|介绍一下|什么是)?棱镜(?:复盘法?)?(?:有哪些内容|是什么|怎么用|介绍一下|内容)?", q):
+        return "", "prism", ""
+    if re.fullmatch(r"(?:查询|查找|搜索一下)?(?:功能性不良(?:分析原因)?(?:FAILUREMODE)?|FAILUREMODE|失效模式)"
+                    r"(?:资料库|清单|目录|库|有哪些)?", re.sub("[-_]", "", q)):
+        return "", "failure_modes", ""
+    short = re.fullmatch(r"(?:请|给我|查询|查找|搜索一下|打开)*(SIP|SOP|WI)[-－]?(\d{3})(?:全文|原文)?", q)
+    if short:
+        return "", "short_code", f"{short[1]}-{short[2]}"
+    # Split only known document types at the edge of a six-digit model, not arbitrary product IDs.
+    normalized = re.sub(r"(?<![A-Z0-9])((?:HJR)?\d{6}D?)[-_]?(?=(?:SIP|PFMEA|QCP|CP|BOM)(?![A-Z0-9]))",
+                        r"\1 ", normalized)
+    normalized = re.sub(r"(?<![A-Z0-9])(SIP|PFMEA|QCP|CP|BOM)[-_]?(?=(?:HJR)?\d{6}D?(?![A-Z0-9]))",
+                        r"\1 ", normalized)
+    parts = quality_part_numbers(normalized)
     if len(parts) > 1:
         return None
     part = next(iter(parts), "")
@@ -152,6 +167,24 @@ def quality_lookup(question, previous=()):
     tail = re.sub(r"^(?:我想知道|请问|请你|请|帮我|那|有关|关于|给我|搜索一下|搜索|查询|查找|查一下)*", "", tail)
     tail = re.sub(r"^(?:型号|机型)?的?", "", tail)
     tail = re.sub(r"(?:罗列给我|列出来|列出|有哪些|有什么|的?资料|呢)+$", "", tail)
+
+    catalog = re.sub(r"^(?:列出|显示|罗列|所有|全部|查看|我要|想看|有哪些|公司|现行|提供)+", "", tail)
+    catalog = re.sub(r"(?:文件|清单|目录|列表|一览表|有哪些|罗列给我)+$", "", catalog)
+    prior_model = old_part if old_kind in {"model", "model_sip", "general_sip", "control", "bom", "pfmea"} else ""
+    if not part and (catalog in {"通用SIP", "SIP通用"} or
+                     (old_kind in {"sip", "model_sip", "general_sip", "lb_sip"} and catalog == "通用") or
+                     (old_kind == "general_sip" and tail == "SIP")):
+        return prior_model, "general_sip", ""
+    if not part and catalog == "SIP":
+        if prior_model and tail == "SIP":
+            return prior_model, "model_sip", ""
+        return "", "sip", ""
+    if not part and catalog in {"BOM", "BOM多阶材料用量", "多阶材料用量", "物料", "物料用量"} and (
+        catalog == "BOM" or "清单" in tail
+    ):
+        return prior_model, "bom", ""
+    if catalog == "PFMEA":
+        return part or prior_model, "pfmea", ""
 
     if part and not tail:
         return part, "model", ""
@@ -185,7 +218,7 @@ def quality_lookup(question, previous=()):
         return part, "drawing", old_detail or "TLCM工序"
     if part and (re.fullmatch(r"(?:全套)?图纸(?:文件)?", tail) or tail == "二维码位置"):
         return part, "drawing", "二维码位置" if tail == "二维码位置" else ""
-    if part and re.fullmatch(r"BOM(?:多阶)?(?:材料用量清单|清单|表)?", tail):
+    if part and re.fullmatch(r"BOM(?:多阶)?(?:材料用量清单|清单|表)?|多阶材料用量清单|物料清单", tail):
         return part, "bom", ""
     if part and tail in {"规格", "规格书", "SPEC", "尺寸", "LCDA尺寸", "LCD尺寸", "外形尺寸"}:
         return part, "spec", tail
@@ -298,3 +331,57 @@ def five_why_summary(markdown, detail):
     if detail != "基本原则":
         parts.append("分析流程\n" + "\n".join(f"{n}、{topic}｜{output}" for n, topic, output, *_ in steps))
     return "\n\n".join(parts)
+
+
+def document_version(title, markdown, indexed=""):
+    """Read explicit version fields, keeping a cited training source separate from its commentary."""
+    header = unicodedata.normalize("NFKC", (markdown or "")[:1600])
+    versions = set(re.findall(r"(?m)^[ \t]*(?:版本号?|版次)\s*:\s*([A-Z]\d+(?:\.\d+)*)\b", header))
+    if indexed:
+        versions.add(indexed)
+    if title.upper().startswith("HBW-"):
+        for line in header.splitlines():
+            cells = [c for c in _table_cells(line) if c and c not in {"NaN", "-"}]
+            for name, value in zip(cells, cells[1:]):
+                if name in {"版次", "版本", "版本号"} and re.fullmatch(r"[A-Z]\d+", value):
+                    versions.add(value)
+        number = control_revision(title, header)
+        if number:
+            versions.add(number)
+    if len(versions) > 1:
+        return "版本冲突，待文控核对"
+    if versions:
+        return versions.pop()
+    basis = re.search(r"基于《[^《》\n]*?(V\d+(?:\.\d+)+)[^《》\n]*\.pptx》", header, re.I)
+    return f"本文件未标明（原课件 {basis[1]}）" if basis else "待确认"
+
+
+def failure_mode_topics(markdown):
+    topics = []
+    column = None
+    for line in markdown.splitlines():
+        cells = _table_cells(line.strip())
+        if not cells:
+            column = None
+        elif "不良项目" in cells and "可能导致原因" in cells:
+            column = cells.index("不良项目")
+        elif column is not None and len(cells) > column and cells[0].isdigit():
+            value = " ".join(cells[column].split())
+            if value not in {"", "NaN", "-"} and len(value) <= 40:
+                topics.append(value)
+    return list(dict.fromkeys(topics))
+
+
+def prism_summary(markdown):
+    section = re.search(r"(?ms)^#+[ \t]*(?:\d+\.\d+\s*)?PRIS四阶段\s*\n(.*?)(?=^#|\Z)", markdown)
+    if not section:
+        return ""
+    rows = [_table_cells(line) for line in section[1].splitlines()]
+    rows = [r for r in rows if len(r) >= 3 and re.match(r"^[PRIS][:：]", r[0])]
+    if [r[0][0] for r in rows] != list("PRIS"):
+        return ""
+    result = [f"{name}：{content}。输出：{output}" for name, content, output, *_ in rows]
+    timing = re.search(r"(?m)^复盘时间分配[：:].{1,100}$", markdown)
+    if timing:
+        result.append(timing[0])
+    return "\n".join(result)

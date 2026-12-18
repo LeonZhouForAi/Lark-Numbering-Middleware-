@@ -1594,3 +1594,96 @@ def test_unavailable_model_has_a_final_reply_without_implicit_retry(app, fault):
         assert send(app, event("failed-model", text="查询品质问题"))["status"] == "duplicate"
     assert len(app[2].replies) == 1 and answer.call_count == 1
     assert "sensitive" not in app[2].replies[0][1] and "重试" in app[2].replies[0][1]
+
+
+def _quality_library(app):
+    docs = [
+        ("general", "HBW-PZ-LCM-SIP-941 LB 电测 SIP(1).md",
+         "## 通用检验\n| 工程名：731024D LCM段电测SIP 文件编号：HBW-PZ-LCM-SIP-941 |\n"
+         "| 产品型号 | NaN | LB（联宝）通用型号标准 | 版本 | NaN | A0 |\n通用判定不能代填。"),
+        ("outer", "HBW-PZ-LCM-SIP-942 LB 外观检验 SIP.md",
+         "## 通用外观\n| 产品型号 | LB联宝通用 | 版本 | A1 |\n仅适用已批准范围"),
+        ("lamp", "HBW-PZ-LCM-SIP-917 灯条组件来料检验规范.md",
+         "## 第 1 页\n版本号: A2\n## 第 4 页\n灯条组件来料检验规范正文。"),
+        ("plan", "HBW-PZ-LCM-WI-946 A1 HJR731024D 控制计划(1).md",
+         "| 控制计划编号/版次：HBW-PZ-LCM-WI-946 A1 | NaN |"),
+        ("failure", "功能性不良分析原因资料库(1)(1).md",
+         "| 序号 | 不良项目 | 可能导致原因 | 改善措施 |\n| 1 | 黑屏 | 连接不良 | 核对连接器 |\n"
+         "| NaN | NaN | 偏移 | 核对工装 |\n| 2 | 亮线 | 原因待查 | 待确认 |"),
+        ("method", "棱镜复盘法_解读版.md", "基于《棱镜复盘法\\_V0.8\\_20250813.pptx》整理\n"
+         "# 3.1 PRIS四阶段\n| P：Problem | 问题描述 | 事实包 |\n| R：Root | 发生原因 | 证据链 |\n"
+         "| I：Improvement | 改善行动 | 措施验证 |\n| S：System | 体系升级 | 标准更新 |\n"
+         "# 3.3 时间原则\n复盘时间分配：问题回顾10%、根因分析60%、改善与体系30%"),
+    ]
+    app[0].apply_document_snapshot([
+        PreparedDocument(k, title, k, k, (Chunk(k, k, title, md),), space_id="quality", markdown=md)
+        for k, title, md in docs
+    ] + [PreparedDocument("feishu:quality:excel946", "HBW-PZ-LCM-WI-946 A1 HJR731024D 控制计划(1).xlsx",
+                          "wiki/quality/excel946", "original", (), "quality", parser_version="wiki-original-v1")])
+
+
+@pytest.mark.parametrize("q", ["731024SIP", "731024 SIP", "SIP731024", "HJR731024D-SIP", "731024D的SIP"])
+def test_sip_model_spacing_and_header_reference_are_not_approval(app, q):
+    _quality_library(app)
+    answer = app[3].answer(q)
+    assert answer.status == "missing"
+    assert all(x in answer.text for x in ["731024", "SIP-941", "工程名", "通用", "未核实"])
+    assert "通用判定不能代填" not in answer.text and app[1].calls == 0
+    assert "SIP-941" not in app[3].answer(q, RetrievalScope(frozenset({"other"}))).text
+
+
+def test_sip_sequence_and_private_followups(app):
+    _quality_library(app)
+    for i, q in enumerate(["SIP", "SIP清单", "731024", "731024SIP", "通用", "SIP", "BOM"]):
+        send(app, event(f"list-{i}", text=q))
+        text = app[2].replies[-1][1]
+        if i in (0, 1):
+            assert "共 3 份" in text and "SIP-917" in text and "A2" in text and "A0" in text
+        if i == 2:
+            assert all(k in text for k in ("控制计划", "wiki/excel946", "图纸", "SIP-941", "BOM"))
+        if i in (4, 5):
+            assert "通用" in text and "SIP-941" in text and "SIP-942" in text and "SIP-917" not in text
+        if i == 6:
+            assert "731024" in text and "BOM" in text
+    send(app, event("new-user", text="SIP", owner="second"))
+    assert "SIP-917" in app[2].replies[-1][1]
+    send(app, event("get-file", text="SIP-917"))
+    assert "灯条组件来料检验规范正文" in app[2].replies[-1][1]
+    assert not app[1].calls
+
+
+@pytest.mark.parametrize("q", ["功能性不良Failure_Mode资料库", "Failure Mode", "失效模式库", "功能性不良资料库"])
+def test_failure_mode_catalog_is_derived_from_sheet_and_scope(app, q):
+    _quality_library(app)
+    send(app, event("modes", text=q))
+    text = app[2].replies[-1][1]
+    assert "黑屏" in text and "亮线" in text and "NaN" not in text and "功能性不良分析原因资料库" in text
+    send(app, event("failure-text", text="原文"))
+    assert "连接不良" in app[2].replies[-1][1]
+    assert not app[1].calls
+    assert "黑屏" not in app[3].answer(q, RetrievalScope(frozenset({"other"}))).text
+
+
+def test_prism_questions_have_verbatim_framework_and_version_boundary(app):
+    _quality_library(app)
+    send(app, event("prism", text="棱镜复盘法有哪些内容"))
+    assert all(t in app[2].replies[-1][1] for t in ("事实包", "证据链", "措施验证", "标准更新", "原课件", "V0.8"))
+    assert "版本：V0.8" not in app[2].replies[-1][1]
+    send(app, event("prism-open", text="棱镜复盘法_解读版"))
+    assert "原课件" in app[2].replies[-1][1] and not app[1].calls
+
+
+def test_controlled_catalog_not_used_for_definitions_or_partial_ids():
+    from feishu_rag.quality_lookup import quality_lookup
+    for q in ("SIP的定义是什么", "BOM怎么展开", "X731024SIP", "7310247SIP", "审核附件里的SIP", "SIPOC"):
+        assert quality_lookup(q) is None
+    assert quality_lookup("通用") is None
+
+
+def test_catalog_shortcuts_respect_other_parts_and_hidden_sources(app):
+    _quality_library(app)
+    scope = RetrievalScope(frozenset({"other"}))
+    for q in ("SIP清单", "PFMEA", "BOM", "棱镜复盘法有哪些内容", "SIP-917", "731024"):
+        result = app[3].answer(q, scope)
+        assert result.status == "missing" and "灯条组件" not in result.text and "excel946" not in result.text
+    assert "SIP-941" not in app[3].answer("731099SIP").text

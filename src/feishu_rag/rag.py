@@ -17,7 +17,8 @@ from .fulltext import (
 )
 from .models import RetrievalScope, SearchResult
 from .quality_lookup import (
-    control_preview, control_revision, control_values, five_why_summary, incoming_lookup, incoming_materials, inspection_limits, instruction_sections,
+    control_preview, control_values, document_version, failure_mode_topics, five_why_summary, incoming_lookup,
+    incoming_materials, inspection_limits, instruction_sections, prism_summary,
     material_pages, quality_lookup, sampling_context,
 )
 from .llm import DeepSeekError
@@ -783,12 +784,9 @@ class RagService:
         md = re.sub(r"(?<=mm)\.(?=[\u3400-\u9fff])", "。", md)
         if len(md) > 60000 or self._unsafe_report_text(md):
             return RagAnswer("【待确认】无法安全引用完整规范，请按文件编号查阅原文。", [], "insufficient")
-        versions = set(re.findall(r"(?:版本号|版次)\s*[:：]\s*([A-Z]\d+)\b", md[:1200]))
-        if row["document_version"]:
-            versions.add(row["document_version"])
-        if len(versions) > 1:
+        version = document_version(title, md, row["document_version"])
+        if "版本冲突" in version:
             return RagAnswer("【待确认】文件标注与索引版本不一致，请文控核对。", [], "insufficient")
-        version = next(iter(versions), "待确认")
         pages = re.split(r"(?m)^##\s*第\s*(\d+)\s*页\s*$", md)
         source = {f"第{pages[i]}页": pages[i+1] for i in range(1, len(pages), 2)} or {"正文": md}
         rules = (
@@ -859,6 +857,39 @@ class RagService:
             return fallback
         return render(answer, cited)
 
+    def _catalog_row(self, title, scope):
+        """Titles can appear in several libraries. Use content only when copies agree."""
+        rows = self.store.fulltext_candidates(title, scope, exact_only=True)
+        if not rows or any((r["markdown"], r["document_version"]) !=
+                           (rows[0]["markdown"], rows[0]["document_version"]) for r in rows[1:]):
+            return None
+        return rows[0]
+
+    def _catalog_label(self, title, scope):
+        row = self._catalog_row(title, scope)
+        version = document_version(title, row["markdown"], row["document_version"]) if row else "待核对"
+        stem = " ".join(title.removesuffix(".md").split())[:150]
+        return f"{stem}｜版本：{version}"
+
+    def _sip_references(self, part, scope, *, general=False):
+        references = []
+        for name in self.store.part_catalog("", "SIP", scope):
+            if self._unsafe_report_text(name) or not re.search(r"(?<![A-Z])SIP(?![A-Z])", name, re.I):
+                continue
+            row = self._catalog_row(name, scope)
+            if row is None:
+                continue
+            header = (row["markdown"] or "")[:1600]
+            if general:
+                if "通用" not in name and not re.search(r"(?m)^\|\s*产品型号\s*\|[^\n]*通用", header):
+                    continue
+            else:
+                project = re.search(r"工程名[：:]\s*([^|\n]{1,90}?)(?:\s+文件编号|[|\n]|$)", header)
+                if not project or not part or part not in quality_part_numbers(project[1]):
+                    continue
+            references.append(self._catalog_label(name, scope))
+        return references
+
     def answer_quality_lookup(self, state, scope: RetrievalScope | None = None) -> RagAnswer:
         part, kind, detail = state
         revision = self.store.knowledge_revision()
@@ -883,20 +914,14 @@ class RagService:
             found = titles(term)
             if len(found) != 1:
                 return None, None
-            rows = self.store.fulltext_candidates(found[0], scope)
-            if not rows or not rows[0]["markdown"] or any(
-                (r["title"], r["document_version"], r["markdown"]) !=
-                (rows[0]["title"], rows[0]["document_version"], rows[0]["markdown"])
-                for r in rows[1:]
-            ):
-                return found[0], None
-            return found[0], rows[0]["markdown"]
+            row = self._catalog_row(found[0], scope)
+            return found[0], row["markdown"] if row else None
 
         def controlled_text(label, body, title):
-            rows = self.store.fulltext_candidates(title, scope)
-            versions = {row["document_version"] for row in rows if row["title"] == title}
-            version = next(iter(versions)) if len(versions) == 1 else None
-            value = f"{label}：\n{body}\n\n依据：{title}｜版本：{version or '待确认'}"
+            source = self._catalog_label(title, scope)
+            if "版本冲突" in source:
+                return text_if_current("现行文件版本冲突，请文控核对。", "missing")
+            value = f"{label}：\n{body}\n\n依据：{source}"
             return text_if_current(value) if not self._unsafe_report_text(value) else text_if_current(UNSAFE_ANSWER, "insufficient")
 
         def render_instruction(sections):
@@ -904,6 +929,52 @@ class RagService:
                 f"**{label}**\n" + ("\n".join(f"- {v}" for v in values) if values else "本页未提取到可核实内容。")
                 for label, values in sections.items()
             )
+
+        if kind in {"failure_modes", "prism"}:
+            term = "功能性不良" if kind == "failure_modes" else "棱镜复盘法_解读版"
+            title, md = unique_source(term)
+            if not title or not md:
+                matches = titles(term)
+                if matches:
+                    return text_if_current(list_titles("请核对资料名称和版次", matches), "ambiguous")
+                return text_if_current(f"未找到可访问的{term}资料。", "missing")
+            if detail in {"原文", "全文"}:
+                return self._answer_fulltext(FulltextRequest(title), scope, show_version=True)
+            if kind == "prism":
+                summary = prism_summary(md)
+                if summary:
+                    return controlled_text("棱镜复盘法 · PRIS 四阶段", summary + "\n\n回复“原文”查看完整解读。", title)
+            else:
+                topics = failure_mode_topics(md)
+                if topics:
+                    return controlled_text("功能性不良资料库（候选文件）",
+                                           "不良项目：" + "、".join(topics[:30]) +
+                                           "\n表中为可能原因和改善方向，不是本案根因。回复“原文”获取资料副本。", title)
+            return self._answer_fulltext(FulltextRequest(title), scope, show_version=True)
+
+        if kind == "short_code":
+            found = [t for t in titles(detail) if re.search(r"(?<![A-Z0-9])" + re.escape(detail) + r"(?![A-Z0-9])", t, re.I)]
+            if len(found) == 1:
+                return self._answer_fulltext(FulltextRequest(found[0]), scope, show_version=True, exact_only=True)
+            if found:
+                return text_if_current(list_titles("请按文件名选择", found), "ambiguous")
+            return text_if_current(f"未找到可访问的 {detail} 正文。", "missing")
+
+        if kind in {"sip", "general_sip", "pfmea"}:
+            topic = "PFMEA" if kind == "pfmea" else "SIP"
+            if kind == "general_sip":
+                found = self._sip_references("", scope, general=True)
+                label = "通用 SIP 参考目录"
+            else:
+                pattern = re.compile(r"(?<![A-Z])" + topic + r"(?![A-Z])", re.I)
+                found = [self._catalog_label(t, scope) for t in titles(topic) if pattern.search(t)]
+                label = f"{part} {topic} 现行清单".strip()
+            if not found:
+                return text_if_current(f"未找到可访问的{label}。", "missing")
+            code = re.search(r"SIP-\d{3}\b", found[0], re.I) if topic == "SIP" else None
+            hint = (f"\n发送短编号（如 {code[0]}）可查原文。通用资料的型号适用性须另行核实。"
+                    if code else "\n按完整文件名查阅。")
+            return text_if_current(list_titles(label, found) + hint)
 
         if kind == "five_why":
             title, md = unique_source("5Why问题分析方法")
@@ -947,7 +1018,7 @@ class RagService:
                 return self._answer_fulltext(FulltextRequest(found[0]), scope, show_version=True)
             if found:
                 note = f"\n\n当前追问：{detail}。请在对应原文中核对项目及适用范围。" if detail else ""
-                return text_if_current(list_titles("LB（联宝）可访问的通用 SIP", found) + note)
+                return text_if_current(list_titles("LB（联宝）可访问的通用 SIP", [self._catalog_label(t, scope) for t in found]) + note)
             return text_if_current("未找到匹配的 LB（联宝）现行 SIP。", "missing")
         if kind == "model_sip":
             found = titles("SIP")
@@ -976,11 +1047,14 @@ class RagService:
             if found:
                 return text_if_current(list_titles(label, found) + "\n判定值以适用项目原文为准。")
             note = "同料号电测作业指导书是操作依据，不能代替 SIP 的验收标准。" if titles("电测") else ""
-            return text_if_current(f"{label}：未核实该型号适用的受控 SIP，不能给出判定值。{note}不会把联宝通用标准或其他料号案例当作本型号标准。", "missing")
+            refs = self._sip_references(part, scope)
+            if refs:
+                note += "\n以下文件工程名含该料号，仅作关联参考，不能据此认定为专用标准：\n" + "\n".join(refs[:8]) + "\n"
+            return text_if_current(f"{label}：未核实该型号适用的受控 SIP，不能给出判定值。{note}通用标准须经适用性确认。可发送短编号查阅。", "missing")
         if kind in {"drawing", "bom", "spec"}:
             label, terms = {
                 "drawing": ("受控图纸", ("图纸",)),
-                "bom": ("BOM", ("BOM", "多阶材料用量清单")),
+                "bom": ("BOM", ("BOM", "多阶材料用量清单", "物料清单")),
                 "spec": ("受控规格书或尺寸图", ("规格", "SPEC", "图纸")),
             }[kind]
             found = list(dict.fromkeys(title for term in terms for title in titles(term)))
@@ -989,6 +1063,8 @@ class RagService:
             if found:
                 return text_if_current(list_titles(f"{part} {label}", found))
             if kind == "bom":
+                if not part:
+                    return text_if_current("未找到可访问的现行 BOM 或多阶材料用量清单。可提供型号核对，或请文控补充批准版清单。", "missing")
                 return text_if_current(f"{part} BOM：未找到可访问的现行 BOM 或多阶材料用量清单。请提供该型号经批准的清单或飞书文件链接。", "missing")
             return text_if_current(f"{part} {detail or label}：知识库未找到可访问的现行{label}。需要该型号经批准的原件，不能用案例、工序指导书或抽检频次代替。", "missing")
         if kind == "precision":
@@ -1040,10 +1116,27 @@ class RagService:
                 return RagAnswer(f"【待确认】未找到 {part} 匹配的现行资料。请核对料号或工序关键词。", [], "missing")
             if open_single and len(titles) == 1:
                 return self._answer_fulltext(FulltextRequest(titles[0]), scope, show_version=True)
-            lines = "\n".join(f"{i}. {' '.join(title.split())[:160]}" for i, title in enumerate(titles[:15], 1))
+            lines = [f"{i}. {self._catalog_label(title, scope)}" for i, title in enumerate(titles[:15], 1)]
             count = f"共 {len(titles)} 份" + ("，列出前 15 份" if len(titles) > 15 else "")
+            if part and not topic:
+                originals = self.store.part_catalog(part, "", scope, originals=True)
+                for kind, term in (("control", "控制计划"), ("drawing", "图纸")):
+                    rows = [row for name in originals if term in name for row in
+                            self.store.fulltext_candidates(name, scope, originals=True, exact_only=True)]
+                    link = self._original_links(rows, kind)
+                    if link:
+                        lines.extend(["", link])
+                refs = self._sip_references(part, scope)
+                if refs:
+                    lines.extend(["", "工程名关联的 SIP（非专用判定依据，通用资料适用性待核实）", *refs[:8]])
+                missing = [name for name, pattern in (("BOM", "BOM|材料用量清单|物料清单"), ("图纸", "图纸"), ("专用 SIP", "SIP"))
+                           if not any(re.search(pattern, t, re.I) for t in titles + originals)]
+                if missing:
+                    lines.extend(["", "未在该型号的现行标题中找到：" + "、".join(missing) + "。请由文控核对。"])
+            if revision != self.store.knowledge_revision():
+                continue
             return RagAnswer(
-                f"{part} 现行资料（{count}）：\n{lines}\n\n需要原文时，请发送「把《完整文档名》的全文发给我」。",
+                f"{part} 现行资料（{count}）：\n" + "\n".join(lines) + "\n\n需要原文时，请发送完整文档名。",
                 [], knowledge_revision=revision,
             )
         return RagAnswer(UPDATING_ANSWER, [], "insufficient")
@@ -1130,7 +1223,7 @@ class RagService:
                         warnings = json.loads(row["conversion_warnings"] or "[]")
                         notice = ("转换提示：" + "；".join(warnings) + "\n\n") if warnings else ""
                         if show_version:
-                            version = row["document_version"] or control_revision(row["title"], markdown)
+                            version = document_version(row["title"], row["markdown"], row["document_version"])
                             notice = f"依据：{row['title']}｜版本：{version or '待确认'}\n\n" + notice
                         if "控制计划" in row["title"] and request.chapter is None and len(markdown.encode("utf-8")) > DIRECT_TEXT_MAX_BYTES:
                             preview = control_preview(markdown)
