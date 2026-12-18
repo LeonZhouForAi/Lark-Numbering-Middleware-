@@ -1979,3 +1979,20 @@ def test_sip_confirmation_respects_scope_conflicting_copies_and_sop_intent(app):
     _sip_fixture(app[0], node="duplicate", suffix="正文不同")
     assert "已确认适用" not in app[3].answer("140025SIP", hidden).text
     assert "SIP-142" not in app[3].answer("140025SIP").text
+
+
+def test_company_8d_advice_timeout_delivers_one_fact_draft_and_no_model_claim(app, company_bubble):
+    from feishu_rag import company_8d
+    from feishu_rag.llm import AdviceTimeout
+
+    app[2].upload_pptx = app[2].upload_docx
+    with patch.object(app[1], "complete_json", side_effect=AdviceTimeout()) as call, \
+            patch.object(company_8d, "render", return_value=b"facts") as render:
+        for _ in range(2):
+            send(app, event("same-id", text=company_bubble + "生成8D报告"))
+    assert call.call_count == render.call_count == len(app[2].files) == 1
+    assert call.call_args.kwargs["advice_timeout"] == 30
+    req, materials, items, refs = render.call_args.args
+    assert not items and "32PCS&6pcs" in req.records and "18.8%" in req.records
+    answer = app[2].replies[-1][1]
+    assert "30 秒" in answer and "事实初稿" in answer and "模型建议" in answer

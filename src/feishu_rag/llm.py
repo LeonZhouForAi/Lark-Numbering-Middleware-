@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import Future
 from typing import Any
 
 from .retry import RetryPolicy
@@ -18,6 +20,10 @@ class DeepSeekError(RuntimeError):
     """模型调用失败，错误信息不包含密钥。"""
 
 
+class AdviceTimeout(DeepSeekError):
+    """The editable company draft can be delivered without model suggestions."""
+
+
 Transport = Callable[[str, dict[str, str], dict[str, Any], float], tuple[int, bytes]]
 
 
@@ -25,12 +31,14 @@ class _DeepSeekNetworkError(RuntimeError):
     pass
 
 
-def _stream_completion(lines):
+def _stream_completion(lines, cancelled=None):
     parts = []
     usage = {}
     finish = None
     model = None
     for line in lines:
+        if cancelled is not None and cancelled.is_set():
+            raise AdviceTimeout()
         if not line.startswith(b"data:"):
             continue
         raw = line[5:].strip()
@@ -49,7 +57,8 @@ def _stream_completion(lines):
     ]}).encode()
 
 
-def _urllib_transport(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> tuple[int, bytes]:
+def _urllib_transport(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float,
+                      *, cancelled=None) -> tuple[int, bytes]:
     request = urllib.request.Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -58,11 +67,48 @@ def _urllib_transport(url: str, headers: dict[str, str], payload: dict[str, Any]
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, _stream_completion(response) if payload.get("stream") else response.read()
+            if cancelled is not None and cancelled.is_set():
+                raise AdviceTimeout()
+            return response.status, _stream_completion(response, cancelled) if payload.get("stream") else response.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise _DeepSeekNetworkError from exc
+
+
+# Never let late network reads accumulate without a bound, even with a stuck provider.
+_ADVICE_SLOTS = threading.BoundedSemaphore(32)
+
+
+def _bounded_advice(transport, url, headers, payload, seconds):
+    """Only the HTTP exchange leaves the worker. Usage, SQLite and replies stay on the caller."""
+    result = Future()
+    cancelled = threading.Event()
+
+    def exchange():
+        try:
+            if cancelled.is_set():
+                return
+            options = {"cancelled": cancelled} if transport is _urllib_transport else {}
+            result.set_result(transport(url, headers, payload, seconds, **options))
+        except Exception as exc:
+            result.set_exception(exc)
+        finally:
+            _ADVICE_SLOTS.release()
+
+    worker = threading.Thread(target=exchange, daemon=True, name="company-8d-advice")
+    if not _ADVICE_SLOTS.acquire(blocking=False):
+        raise DeepSeekError("建议生成繁忙")
+    try:
+        worker.start()
+    except Exception:
+        _ADVICE_SLOTS.release()
+        raise
+    try:
+        return result.result(timeout=seconds)
+    except TimeoutError as exc:
+        cancelled.set()
+        raise AdviceTimeout() from exc
 
 
 class DeepSeekClient:
@@ -119,7 +165,7 @@ class DeepSeekClient:
             total_tokens,
         )
 
-    def _chat_completion(self, payload: dict[str, Any], purpose: str) -> str:
+    def _chat_completion(self, payload: dict[str, Any], purpose: str, *, advice_timeout=None) -> str:
         minimax = self.model == "MiniMax-M4" and self.base_url == "https://api.minimax.cn/v1"
         if minimax:
             payload.pop("temperature", None)
@@ -129,20 +175,16 @@ class DeepSeekClient:
             payload.update(stream=True, reasoning_effort="medium", max_tokens=24576,
                            stream_options={"include_usage": True})
 
-        def request() -> tuple[int, bytes]:
-            return self._transport(
-                f"{self.base_url}/chat/completions",
-                {
-                    "Authorization": f"Bearer {self._api_key}",
-                    "Content-Type": "application/json",
-                },
-                payload,
-                max(self.timeout, 180) if minimax else self.timeout,
-            )
-
+        url = f"{self.base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
         provider = "MiniMax" if minimax else "DeepSeek"
         try:
-            status, raw = request()
+            if minimax and advice_timeout is not None:
+                status, raw = _bounded_advice(self._transport, url, headers, payload, advice_timeout)
+            else:
+                status, raw = self._transport(url, headers, payload, max(self.timeout, 180) if minimax else self.timeout)
+        except AdviceTimeout:
+            raise
         except Exception as exc:
             raise DeepSeekError(
                 f"{provider} 请求结果不明，已停止自动重试；费用请以服务商账单为准"
@@ -198,7 +240,13 @@ class DeepSeekClient:
         *,
         purpose: str = "chunking",
         max_tokens: int = 2000,
+        advice_timeout: float | None = None,
     ) -> dict[str, Any]:
+        if advice_timeout is not None and (
+            purpose != "quality_slides" or isinstance(advice_timeout, bool)
+            or not isinstance(advice_timeout, (int, float)) or not 0 < advice_timeout <= 180
+        ):
+            raise ValueError("advice_timeout 仅适用于报告建议，须在 0 到 180 秒之间")
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 1 <= max_tokens <= 8000:
             raise ValueError("max_tokens 超出允许范围")
         content = self._chat_completion(
@@ -214,7 +262,7 @@ class DeepSeekClient:
                 "thinking": {"type": "disabled"},
                 "response_format": {"type": "json_object"},
             },
-            purpose,
+            purpose, advice_timeout=advice_timeout,
         )
         try:
             result = json.loads(content)

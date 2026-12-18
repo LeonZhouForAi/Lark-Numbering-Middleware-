@@ -9,13 +9,14 @@ from pptx.dml.color import RGBColor
 from pptx.enum.text import PP_ALIGN
 from pptx.util import Pt
 
-from .llm import DeepSeekError
+from .llm import AdviceTimeout, DeepSeekError
 from .report_document import ReportIncomplete, SQE_EVIDENCE_RULE, plain
 from .report_slides import _briefing_rules, _text, _width, _write, measurements, NAVY, WHITE
 
 MASTER = Path(__file__).with_name("company_8d.pptx")
 BLUE = "006CB7"
 PENDING = "待补充"
+ADVICE_TIMEOUT = 30
 
 
 def requested(request):
@@ -81,9 +82,13 @@ def draft(request, evidence, materials, llm, is_unsafe):
     payload = {"项目": _ADVICE, "本次记录": records, "仅供参考": [e.text for e in evidence]}
     try:
         response = llm.complete_json(prompt + SQE_EVIDENCE_RULE + _briefing_rules(),
-                                     json.dumps(payload, ensure_ascii=False), purpose="quality_slides", max_tokens=2400)
+                                     json.dumps(payload, ensure_ascii=False), purpose="quality_slides",
+                                     max_tokens=2400, advice_timeout=ADVICE_TIMEOUT)
         items = _checked_advice(response, "\n".join(records), is_unsafe)
         reason = "模型建议未通过核对"
+    except AdviceTimeout:
+        items = {}
+        reason = f"模型建议未在 {ADVICE_TIMEOUT} 秒内返回"
     except DeepSeekError:
         items = {}
         reason = "模型分析暂不可用"
