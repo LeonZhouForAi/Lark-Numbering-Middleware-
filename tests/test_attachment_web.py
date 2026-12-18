@@ -1256,3 +1256,125 @@ def test_company_word_fallback_with_model_outage(app):
         answer = app[3].answer("生成8D Word报告：终检发现2件黑屏")
     assert answer.docx and not answer.pptx and "模型分析暂不可用" in answer.text
     assert "终检发现2件黑屏" in parse_inline(answer.filename, answer.docx).text
+
+
+@pytest.fixture
+def company_bubble(tmp_path, monkeypatch):
+    from feishu_rag import company_8d
+
+    master = tmp_path / "company_8d.pptx"
+    master.touch()
+    monkeypatch.setattr(company_8d, "MASTER", master)
+    return "●到料数：701PCS\n●检验数&不良数：32PCS&6pcs\n●不良率：18.8%\n●不良现象：抽检32PCS，来料保护膜气泡6PCS\n"
+
+
+@pytest.mark.parametrize("command", ["生成8D报告，PPT模板", "生成8D报告", "生成8D报告PPT"])
+def test_company_bubble_keeps_original_data_and_ignores_unused_fields(app, company_bubble, command):
+    from feishu_rag import company_8d
+
+    response = _brief(quote="来料保护膜气泡6PCS")
+    response["items"]["D2"]["action"] = "记录6件不良品的编号"
+    response["items"]["D4a"].update(fact="来料保护膜气泡6PCS", action="核对6件样品的贴膜记录")
+    with patch.object(app[1], "complete_json", return_value=response) as model, \
+            patch.object(company_8d, "render", return_value=b"draft") as render:
+        answer = app[3].answer(company_bubble + command)
+    assert answer.pptx == b"draft" and "已生成可编辑的公司版" in answer.text
+    assert model.call_count == 1 and model.call_args.kwargs["purpose"] == "quality_slides"
+    req, _, items, _ = render.call_args.args
+    assert req.records == company_bubble.strip()
+    assert items["D4a"]["action"] == "核对6件样品的贴膜记录"
+    assert "fact" not in items["D4a"] and "D2" not in items
+
+
+@pytest.mark.parametrize("invalid", ["追加100件", "追加16 PCS", "按6批验证", "达到8%", "核查0.6mm",
+                                     "复测 99 μm", "https://example.com", "过长内容" * 20, None])
+def test_company_bad_advice_cannot_block_other_sections(app, company_bubble, invalid):
+    from feishu_rag import company_8d
+
+    response = _brief(quote="来料保护膜气泡6PCS")
+    response["items"]["D6"].update(action=invalid, proof="关联判据也不能保留")
+    with patch.object(app[1], "complete_json", return_value=response), \
+            patch.object(company_8d, "render", return_value=b"draft") as render:
+        answer = app[3].answer(company_bubble + "生成8D报告，PPT模板")
+    assert answer.pptx and "D6" in answer.text
+    req, _, items, _ = render.call_args.args
+    assert "D6" not in items and items["D4a"]["action"] == "同条件复测"
+    assert "701PCS" in req.records and "32PCS&6pcs" in req.records and "18.8%" in req.records
+
+
+@pytest.mark.parametrize("bad", [{}, {"items": []}, {"items": {"D6": "无效"}}])
+def test_company_malformed_advice_returns_facts_only(app, company_bubble, bad):
+    from feishu_rag import company_8d
+
+    with patch.object(app[1], "complete_json", return_value=bad), \
+            patch.object(company_8d, "render", return_value=b"draft") as render:
+        answer = app[3].answer(company_bubble + "生成8D报告，PPT模板")
+    assert answer.pptx and "事实初稿" in answer.text
+    assert not render.call_args.args[2]
+
+
+def test_company_fallback_cannot_expose_unsafe_input_or_oversized_attachment(app, company_bubble):
+    from feishu_rag import company_8d
+    from feishu_rag.report_document import parse_document_request
+
+    with patch.object(company_8d, "render") as render:
+        answer = app[3].answer(company_bubble + "https://example.com\n生成8D报告，PPT模板")
+        assert not answer.pptx
+        request = parse_document_request("根据附件生成8D报告PPT")
+        task = {"materials": [{"text": "泡" * 60001, "warnings": []}]}
+        assert not app[3].answer_document(request, task=task).pptx
+        assert not app[1].calls
+        render.assert_not_called()
+
+
+@pytest.mark.parametrize(("source", "advice"), [
+    ("抽检32 PCS，气泡6pcs", "核对6件异常品"),
+    ("抽检32件，气泡6件", "核对6 PCS 异常品"),
+    ("抽检32件，气泡６ＰＣＳ", "核对6件异常品"),
+])
+def test_generic_brief_accepts_equivalent_piece_count(app, source, advice):
+    response = _brief(quote=source)
+    response["items"]["D4a"]["action"] = advice
+    with patch.object(app[1], "complete_json", return_value=response):
+        answer = app[3].answer(source + "，生成8D报告PPT")
+    assert answer.pptx and advice in parse_inline(answer.filename, answer.pptx).text
+
+
+def test_company_accepts_unique_advice_ids_without_guessing_positions():
+    from feishu_rag.company_8d import _checked_advice
+
+    result = {"items": [
+        {"id": "D6", "action": "选择独立批次", "proof": "核对验收标准"},
+        {"id": "D7", "action": "评估修订检验规范"},
+        {"id": "D7", "action": "冲突内容"},
+        {"id": "D4a", "action": "仅更改贴附方式", "proof": "若气泡随条件改变则支持该假设"},
+        {"id": "D4b", "action": "追加100件", "proof": "不应保留"},
+        {"id": ["D8"], "action": "不应保留"},
+    ]}
+    checked = _checked_advice(result, "抽检32PCS，气泡6PCS", RagService._unsafe_report_text)
+    assert set(checked) == {"D4a", "D6"}
+    assert checked["D4a"]["action"] == "仅更改贴附方式"
+
+
+def test_ppt_retry_suffix_is_not_a_case_record():
+    from feishu_rag.report_document import parse_document_request
+
+    command = "生成8D报告，PPT模板，再试一次"
+    assert parse_document_request(command).records == ""
+    assert parse_document_request("保护膜气泡6PCS，" + command).records == "保护膜气泡6PCS"
+    assert parse_document_request(command + "后仍有气泡").records == "再试一次后仍有气泡"
+
+
+@pytest.mark.parametrize(("record", "expected"), [
+    ("到料701PCS，抽检32PCS，来料保护膜气泡6PCS，不良率18.8%",
+     {"到料数": "701PCS", "抽检数": "32", "不良数": "6", "不良率": "18.8%"}),
+    ("抽检32 pcs，保护膜气泡6 件", {"抽检数": "32", "不良数": "6"}),
+    ("抽检32件，抽检36件，气泡6个", {}),
+    ("不良现象：终检发现2件黑屏", {"不良数": "2"}),
+    ("抽检3 2件，气泡6个", {}),
+    ("抽检32件，其中6件气泡", {"抽检数": "32", "不良数": "6"}),
+    ("抽检32PCS，已排除气泡6PCS，目标不良率1%", {"抽检数": "32"}),
+])
+def test_8d_inline_counts_require_unambiguous_roles(record, expected):
+    from feishu_rag.company_8d import _inline_counts
+    assert _inline_counts(record) == expected

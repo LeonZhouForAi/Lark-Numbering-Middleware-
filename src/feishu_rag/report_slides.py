@@ -49,6 +49,18 @@ def _sections(kind):
     )
 
 
+_MEASURE = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?)[ \t]*(pcs|件|片|批|台|个|次|%|°c|mm|μm|um|nm|cm|mg|kg|ppm)",
+    re.I,
+)
+
+
+def measurements(text):
+    """Compare complete number/unit pairs without rewriting the user's record."""
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    return {(number, "件" if unit == "pcs" else unit) for number, unit in _MEASURE.findall(normalized)}
+
+
 def _width(text):
     return sum(1 if unicodedata.east_asian_width(c) in "WFA" else 0.59 for c in text)
 
@@ -214,18 +226,15 @@ def render_quality_brief(request, evidence, materials, llm, is_unsafe):
         d2 = items["D2"]
         if re.search(r"补.{0,16}(?:编号|样品号)", d2["action"]):
             d2["action"] = "对照送检清单核实总数和每件异常品的编号，只补缺项"
+    known = measurements("\n".join(records))
     for value in [subject, *(items[code][k] for code in sections for k in ("action", "proof"))]:
-        for number in re.findall(r"(?<![A-Za-z])\d+(?:\.\d+)?(?:%|件|批|台|个|次|片|℃|mm|pcs)", value, re.I):
-            if not any(re.search(r"(?<![\d.])" + re.escape(number), r, re.I) for r in records):
-                raise ReportIncomplete("报告出现本次记录以外的数量或规格，请核对")
+        if measurements(value) - known:
+            raise ReportIncomplete("报告出现本次记录以外的数量或规格，请核对")
     references = ["资料依据为本次上传的附件" if materials else "资料依据为本次提供的问题记录"]
     if request.missing_basis:
         references[0] += "，指定的参考文件待核对"
     references.extend(e.label for e in evidence)
     if request.pptx:
-        from . import company_8d
-        if company_8d.requested(request):
-            return company_8d.render(request, materials, items, references)
         return _deck(request, pages, subject, lead, items, references)
     doc = _new_report(request.title)
     doc.add_paragraph(lead if materials else request.records)

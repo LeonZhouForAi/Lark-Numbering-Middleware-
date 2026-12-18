@@ -698,25 +698,20 @@ class RagService:
             if not request.eight_d and not evidence and not materials and not records:
                 raise ReportIncomplete("缺少明确报告主题或相关材料，请补充主题、用途或资料")
             request = replace(request, records=records)
-            if brief:
+            if company:
+                document, notice = company_8d.draft(request, evidence, materials, self.llm, self._unsafe_report_text)
+            elif brief:
                 from .report_slides import render_quality_brief
                 try:
                     document = render_quality_brief(request, evidence, materials, self.llm, self._unsafe_report_text)
-                    fallback = False
                 except DeepSeekError:
-                    if company:
-                        document = company_8d.render(request, materials, references=[e.label for e in evidence])
-                    elif request.eight_d and not request.pptx:
-                        document = render_eight_d(request, evidence, materials)
-                    else:
+                    if not request.eight_d or request.pptx:
                         raise
-                    fallback = True
-                format_name = "PowerPoint" if request.pptx else "Word"
-                notice = f"已生成可编辑的 {format_name} 初稿。请核对已知记录、建议验证方法和待补证据后再签发。"
-                if fallback:
+                    document = render_eight_d(request, evidence, materials)
                     notice = "模型分析暂不可用。已整理可编辑的 8D 事实初稿，调查建议供参考，根因和效果待核实。"
-                    if company:
-                        notice += "完整输入见异常描述页备注。"
+                else:
+                    format_name = "PowerPoint" if request.pptx else "Word"
+                    notice = f"已生成可编辑的 {format_name} 初稿。请核对已知记录、建议验证方法和待补证据后再签发。"
             elif request.quality_format and not request.eight_d:
                 if len(records) + sum(map(len, materials)) > 60000:
                     raise ReportIncomplete("材料超出单份报告的处理范围，请按主题拆分")
