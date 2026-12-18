@@ -413,8 +413,13 @@ class RagService:
             return RagAnswer(QUALITY_GUIDE, [])
         fulltext_request = parse_fulltext_request(question)
         if fulltext_request is not None:
-            if isinstance(self.store, IndexStore) and (model := bom_model(fulltext_request.target)):
-                return self.answer_quality_lookup((model, "bom", ""), scope)
+            if isinstance(self.store, IndexStore) and fulltext_request.chapter is None:
+                target = fulltext_request.target
+                state = quality_lookup(target)
+                if state and (state[1] in {"bom", "bom_control"} or (
+                    state[1] == "model_sip" and not target.upper().startswith("HBW-")
+                )):
+                    return self.answer_quality_lookup(state, scope)
             return self._answer_fulltext(fulltext_request, scope)
         named_document = self.answer_named_document(question, scope)
         if named_document is not None:
@@ -1045,14 +1050,18 @@ class RagService:
                 return text_if_current(UNSAFE_ANSWER, "insufficient")
             return text_if_current(text)
 
+        if kind == "bom_control":
+            bom = self._part_original_links(part, "bom", scope)
+            plan = self._part_original_links(part, "control", scope)
+            return text_if_current("\n\n".join([
+                bom or f"未找到可访问的 {part} BOM 原件。",
+                plan or f"未找到可访问的 {part} 控制计划原件。",
+            ]), "answerable" if bom or plan else "missing")
         if kind in {"drawing", "control", "check_sheet"}:
-            topic = {"drawing": "图纸", "control": "控制计划", "check_sheet": detail}[kind]
             if kind == "check_sheet":
-                originals = self.store.fulltext_candidates(topic, scope, originals=True)
+                links = self._original_links(self.store.fulltext_candidates(detail, scope, originals=True), kind)
             else:
-                originals = [row for title in self.store.part_catalog(part, topic, scope, originals=True)
-                             for row in self.store.fulltext_candidates(title, scope, originals=True) if row["title"] == title]
-            links = self._original_links(originals, kind)
+                links = self._part_original_links(part, kind, scope)
             if links:
                 return text_if_current(links)
             if kind == "check_sheet":
@@ -1078,13 +1087,26 @@ class RagService:
             label = f"{part} SIP" + (f" · {detail}" if detail else "")
             topic = detail.split("/")[-1]
             applicable, refs = self._sip_references(part, scope)
+
+            def open_sip(title):
+                answer = self._answer_fulltext(FulltextRequest(title), scope, show_version=True, exact_only=True)
+                if answer is None or self.store.knowledge_revision() != revision:
+                    return RagAnswer(UPDATING_ANSWER, [], "insufficient")
+                return answer
+
+            if topic.startswith("SIP-"):
+                names = [t for t in found + applicable if re.search(
+                    r"(?<![A-Z0-9])" + re.escape(topic) + r"(?![A-Z0-9])", t, re.I)]
+                if len(names) == 1:
+                    return open_sip(names[0])
+                if names:
+                    return text_if_current(list_titles("请按文件名选择", names), "ambiguous")
+                return text_if_current("未找到该型号与编号相符的现行 SIP，请核对型号和三位编号。", "missing")
             if applicable and topic != "电测作业":
                 if topic in {"外观", "电测"}:
                     applicable = [t for t in applicable if topic in t]
                     if len(applicable) == 1 and not any(topic in t for t in found):
-                        if revision != self.store.knowledge_revision():
-                            return RagAnswer(UPDATING_ANSWER, [], "insufficient")
-                        return self._answer_fulltext(FulltextRequest(applicable[0]), scope, show_version=True)
+                        return open_sip(applicable[0])
                 if applicable:
                     direct = (list_titles(label, found) + "\n\n") if found else ""
                     return text_if_current(direct + self._applicable_sips(part, applicable, scope))
@@ -1116,9 +1138,11 @@ class RagService:
                 note += "\n以下文件工程名含该料号，仅作关联参考，不能据此认定为专用标准：\n" + "\n".join(refs[:8]) + "\n"
             return text_if_current(f"{label}：未核实该型号适用的受控 SIP，不能给出判定值。{note}通用标准须经适用性确认。可发送短编号查阅。", "missing")
         if kind == "bom":
-            links = self._bom_links(part, scope)
+            links = self._part_original_links(part, "bom", scope)
             if links:
                 return text_if_current(links)
+            if detail == "原件":
+                return text_if_current(f"未找到可访问的 {part} BOM Excel 原件，请核对型号、版本或文件权限。", "missing")
         if kind in {"drawing", "bom", "spec"}:
             label, terms = {
                 "drawing": ("受控图纸", ("图纸",)),
@@ -1178,7 +1202,7 @@ class RagService:
             ]
             if revision != self.store.knowledge_revision():
                 continue
-            bom = self._bom_links(part, scope) if part and not topic else ""
+            bom = self._part_original_links(part, "bom", scope) if part and not topic else ""
             applicable, refs = self._sip_references(part, scope) if part and not topic else ([], [])
             sip = self._applicable_sips(part, applicable, scope) if applicable else ""
             if revision != self.store.knowledge_revision():
@@ -1197,10 +1221,8 @@ class RagService:
                 originals = self.store.part_catalog(part, "", scope, originals=True)
                 if bom:
                     lines.extend(["", bom])
-                for kind, term in (("control", "控制计划"), ("drawing", "图纸")):
-                    rows = [row for name in originals if term in name for row in
-                            self.store.fulltext_candidates(name, scope, originals=True, exact_only=True)]
-                    link = self._original_links(rows, kind)
+                for kind in ("control", "drawing"):
+                    link = self._part_original_links(part, kind, scope)
                     if link:
                         lines.extend(["", link])
                 if sip:
@@ -1220,13 +1242,14 @@ class RagService:
             )
         return RagAnswer(UPDATING_ANSWER, [], "insufficient")
 
-    def _bom_links(self, part, scope):
-        # Only return a link governed by the wiki ACL. Never copy a BOM into a chat attachment.
-        names = self.store.part_catalog(part, "", scope, originals=True)
-        rows = [row for name in names if bom_model(name)
+    def _part_original_links(self, part, kind, scope):
+        # Only return a link governed by the wiki ACL. Never copy an Excel workbook into chat.
+        topic = {"bom": "", "control": "控制计划", "drawing": "图纸"}[kind]
+        names = self.store.part_catalog(part, topic, scope, originals=True)
+        rows = [row for name in names if kind != "bom" or bom_model(name)
                 for row in self.store.fulltext_candidates(name, scope, originals=True, exact_only=True)
                 if row["title"] == name]
-        return self._original_links(rows, "bom")
+        return self._original_links(rows, kind)
 
     def _original_links(self, originals, kind):
         links = []
@@ -1247,9 +1270,10 @@ class RagService:
                         "", question.strip()).strip(" 《》?？。")
         plan = re.fullmatch(r"HBW-(?:[A-Z0-9]+-)+\d{3}\s*[A-Z]\d+\s*(?:HJR)?\d{6}D?\s*控制计划"
                             r"(?:[(（]\d+[)）])?(?:\.xlsx?)?", target, re.I)
-        if original_bom := bom_model(target):
+        if original_bom := bom_model(re.sub(r"\.md$", "", target, flags=re.I)):
             # Look for the original before considering an identically titled Markdown conversion.
-            return self.answer_quality_lookup((original_bom, "bom", ""), scope)
+            original = "原件" if re.search(r"\.xlsx?$", target, re.I) else ""
+            return self.answer_quality_lookup((original_bom, "bom", original), scope)
         if plan:
             revision = self.store.knowledge_revision()
             originals = self.store.fulltext_candidates(target, scope, originals=True, exact_only=True)

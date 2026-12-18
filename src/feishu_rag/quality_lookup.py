@@ -135,10 +135,14 @@ def quality_lookup(question, previous=()):
     q = re.sub(r"\s+", "", normalized)
     if re.search(r"审核|审查|评审|生成|撰写|编写|制作|修改|刚上传|这份附件", q):
         return None
-    requested = re.sub(r"^(?:搜索一下|搜索|请|帮我|查找|查询|查一下|打开|调出|提供)+", "", q)
-    bom = bom_model(re.sub(r"(?:原件|原文|全文|文件|附件)$", "", requested))
-    if bom:
-        return bom, "bom", ""
+    requested = re.sub(r"^(?:请你|请|麻烦|把|给我|发我|发送|我要|搜索一下|搜索|帮我|查找|查询|查一下|打开|调出|提供|下载)+",
+                       "", q)
+    requested = re.sub(r"(?:发给我|发送给我|给我|发我|发一下|下载一下|下载)$", "", requested)
+    requires_original = "下载" in q or bool(re.search(
+        r"(?:原件|原文件|原始文件|EXCEL|\.XLSX?|附件)(?:原文|全文)?$", requested))
+    bom_title = re.sub(r"(?:原件|原文件|原始文件|(?:原始?)?EXCEL|原文|全文|文件|调出附件|附件|\.MD)$", "", requested)
+    if bom := bom_model(bom_title):
+        return bom, "bom", "原件" if requires_original else ""
     file_request = re.fullmatch(r"(.{3,90}?)调出附件", q)
     if file_request and "CHECK" in file_request[1] and "SHEET" in file_request[1]:
         return "", "check_sheet", file_request[1]
@@ -175,7 +179,7 @@ def quality_lookup(question, previous=()):
 
     catalog = re.sub(r"^(?:列出|显示|罗列|所有|全部|查看|我要|想看|有哪些|公司|现行|提供)+", "", tail)
     catalog = re.sub(r"(?:文件|清单|目录|列表|一览表|有哪些|罗列给我)+$", "", catalog)
-    prior_model = old_part if old_kind in {"model", "model_sip", "general_sip", "control", "bom", "pfmea"} else ""
+    prior_model = old_part if old_kind in {"model", "model_sip", "general_sip", "control", "bom", "bom_control", "pfmea"} else ""
     if not part and (catalog in {"通用SIP", "SIP通用"} or
                      (old_kind in {"sip", "model_sip", "general_sip", "lb_sip"} and catalog == "通用") or
                      (old_kind == "general_sip" and tail == "SIP")):
@@ -184,8 +188,15 @@ def quality_lookup(question, previous=()):
         if prior_model and tail == "SIP":
             return prior_model, "model_sip", ""
         return "", "sip", ""
-    if not part and re.fullmatch(r"BOM(?:原件|原文|全文|附件)", requested):
-        return prior_model, "bom", ""
+    pair = re.sub(r"(?:原件|原文件|原始文件|发给我|附件|全文)$", "", tail)
+    kinds = re.split(r"[和及与、+&]", pair)
+    if len(kinds) == 2 and (part or prior_model) and (
+        {"BOM", "物料清单", "多阶材料用量清单"} & set(kinds)
+        and {"控制计划", "QCP", "CP"} & set(kinds)
+    ):
+        return part or prior_model, "bom_control", ""
+    if not part and bom_title == "BOM":
+        return prior_model, "bom", "原件" if requires_original else ""
     if not part and catalog in {"BOM", "BOM多阶材料用量", "多阶材料用量", "物料", "物料用量"} and (
         catalog == "BOM" or "清单" in tail
     ):
@@ -194,7 +205,9 @@ def quality_lookup(question, previous=()):
         return part or prior_model, "pfmea", ""
 
     if old_kind == "bom" and q in {"原件", "原文", "全文"}:
-        return old_part, "bom", ""
+        return old_part, "bom", "原件" if q == "原件" else old_detail
+    if old_part and old_kind in {"model_sip", "general_sip"} and q in {"原文", "全文"}:
+        return old_part, old_kind, old_detail
     if old_kind in {"fixture", "screw"} and q in {"原文", "全文"}:
         return old_part, old_kind, "原文"
     if old_kind == "fixture" and q in {*_INSTRUCTION_SECTIONS, "重点管理", "操作步骤"}:
@@ -219,6 +232,8 @@ def quality_lookup(question, previous=()):
     if ("联宝" in q or re.search(r"(?<![A-Z0-9])LB(?![A-Z0-9])", question, re.I)) and "SIP" in q and not part:
         return "", "lb_sip", ""
     if part and "SIP" in tail:
+        if code := re.fullmatch(r"SIP[-_]?(\d+)(?:全文|原文)?", tail):
+            return part, "model_sip", "SIP-" + (code[1] if len(code[1]) == 3 else "?")
         detail = next((value for term, value in _SIP_DETAILS.items() if term in tail and term != "电测"), "")
         return part, "model_sip", ("电测" if "电测" in tail else "") + (f"/{detail}" if detail else "")
     if not part and old_kind in {"model_sip", "lb_sip", "general_sip"} and q in _SIP_DETAILS:

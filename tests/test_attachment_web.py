@@ -1996,3 +1996,82 @@ def test_company_8d_advice_timeout_delivers_one_fact_draft_and_no_model_claim(ap
     assert not items and "32PCS&6pcs" in req.records and "18.8%" in req.records
     answer = app[2].replies[-1][1]
     assert "30 秒" in answer and "事实初稿" in answer and "模型建议" in answer
+
+
+@pytest.mark.parametrize("q", [
+    "731024D的BOM发给我", "请把BOM多阶材料用量清单731024D发给我", "我要731024的物料清单原文件",
+    "发我731024D的BOM原始Excel", "731024DBOM下载一下",
+    "BOM多阶材料用量清单731024D.md", "731024D的BOM调出附件",
+])
+def test_bom_original_request_phrases(app, q):
+    _add_bom_original(app[0])
+    _add_bom_original(app[0], "BOM多阶材料用量清单731025D.xlsx", "wrongItem")
+    send(app, event("take-bom", text=q))
+    reply = app[2].replies[-1][1]
+    assert "wiki/sheetBom" in reply and "wrongItem" not in reply
+    assert not app[2].files and not app[1].calls
+
+
+def test_explicit_original_bom_never_returns_markdown_when_link_is_hidden(app):
+    title = "BOM多阶材料用量清单731024D.md"
+    app[0].apply_document_snapshot([PreparedDocument(
+        "bom", title, "copy", "hash", (Chunk("cp", "bom", title, "表格副本"),), "public", markdown="表格副本")])
+    _add_bom_original(app[0])
+    hidden = RetrievalScope(frozenset({"public"}))
+    for q in ("731024D BOM原件", "BOM多阶材料用量清单731024D.xlsx", "731024D的BOM原文件"):
+        answer = app[3].answer(q, hidden)
+        assert answer.status == "missing" and "原件" in answer.text
+        assert "sheetBom" not in answer.text and "表格副本" not in answer.text
+    for q in ("731024D的BOM发给我", "BOM多阶材料用量清单731024D.md"):
+        assert "wiki/sheetBom" in app[3].answer(q).text
+
+
+def test_fulltext_model_sip_keeps_selection_and_scoped_approval(app):
+    _sip_fixture(app[0])
+    _sip_fixture(app[0], "143")
+    title = "HBW-GC-LCM-SOP-999 140025D LCM电测作业指导书.md"
+    app[0].apply_document_snapshot([PreparedDocument(
+        "sop", title, "sop", "sop", (Chunk("sp", "sop", title, "作业步骤"),), "quality", markdown="作业步骤")])
+    for q in ("140025D SIP 全文", "请把140025SIP全文给我", "140025D的SIP原文"):
+        text = app[3].answer(q).text
+        assert "SIP-142" in text and "SIP-143" in text and "SOP-999" not in text
+    for i, q in enumerate(["140025SIP", "原文", "140025D SIP-142", "140025D电测SIP全文"]):
+        send(app, event(f"sip-full-{i}", text=q))
+        text = app[2].replies[-1][1]
+        assert "SIP-" in text and "客户专用要求优先" in text
+        if i == 2:
+            assert "合成外观" in text and "143" not in text
+        if i == 3:
+            assert "合成电测" in text and "142" not in text
+    for q in ["140025D SIP-141", "140026D SIP-142", "140025DSIP-1420"]:
+        answer = app[3].answer(q)
+        assert "合成" not in answer.text and "已确认适用" not in answer.text
+    assert not app[1].calls
+
+
+@pytest.mark.parametrize("q", ["731024BOM和控制计划", "731024D控制计划及BOM", "731024的物料清单、控制计划原件"])
+def test_combined_original_lookup_is_scoped_and_keeps_missing_link_explicit(app, q):
+    _quality_library(app)
+    _add_bom_original(app[0], "BOM多阶材料用量清单731025D.xlsx", "wrong")
+    first = app[3].answer(q)
+    assert "wiki/excel946" in first.text and "BOM" in first.text and "未找到" in first.text
+    assert "wiki/wrong" not in first.text
+    _add_bom_original(app[0])
+    send(app, event("pair", text=q))
+    reply = app[2].replies[-1][1]
+    assert "wiki/sheetBom" in reply and "wiki/excel946" in reply and "wiki/wrong" not in reply
+    assert "未找到" not in reply and "SIP" not in reply
+    blocked = app[3].answer(q, RetrievalScope(frozenset({"another"})))
+    assert blocked.status == "missing" and "wiki/" not in blocked.text
+    send(app, event("pair-bom", text="BOM"))
+    assert "wiki/wrong" not in app[2].replies[-1][1] and "wiki/sheetBom" in app[2].replies[-1][1]
+    assert not app[2].files and not app[1].calls
+
+
+def test_download_phrases_cannot_silently_downgrade_to_conversion(app):
+    title = "BOM多阶材料用量清单731024D.md"
+    app[0].apply_document_snapshot([PreparedDocument(
+        "cp", title, "cp", "hash", (Chunk("cp", "cp", title, "表格副本"),), markdown="表格副本")])
+    for q in ("请下载731024D的BOM", "把731024D的BOM原始Excel发给我", "731024D BOM原件发给我"):
+        reply = app[3].answer(q)
+        assert "原件" in reply.text and "表格副本" not in reply.text and reply.status == "missing"
