@@ -1788,3 +1788,60 @@ def test_numbered_inspection_table_keeps_threshold_conditions_and_ignores_partia
     assert "下一条" not in summary and "其他附件" not in summary
     assert inspection_overview({"正文": "1 贴片\n1.缺陷不接受。"}) == ("", set())
     assert inspection_overview({"第4页": source["第4页"].replace("4 焊接", "2 焊接")}) == ("", set())
+
+
+def test_provider_split_routes_only_normal_answers_and_never_falls_back(app):
+    from feishu_rag.llm import DeepSeekError
+    from feishu_rag.report_document import QUALITY_SECTIONS
+
+    store, main, feishu, _ = app
+    qa = LLM()
+    app_split = (store, main, feishu, RagService(store, main, qa_llm=qa))
+    name = "演示 PFMEA"
+    store.apply_document_snapshot([PreparedDocument("demo", name, "demo", "checksum",
+        (Chunk("demo", "demo", name, "核对装配工序的定位销。"),), markdown="核对装配工序的定位销。")])
+    reply = {"status": "answerable", "answer": "核对装配工序的定位销。", "clarifying_question": "",
+             "evidence_quotes": ["核对装配工序的定位销"]}
+    with patch.object(qa, "complete_json", return_value=reply) as ordinary:
+        send(app_split, event("ask", text="演示 PFMEA 如何检查定位销？"))
+        assert ordinary.call_count == 1 and ordinary.call_args.kwargs["purpose"] == "answer"
+        send(app_split, event("catalog", text="SIP清单"))
+        assert ordinary.call_count == 1 and not main.calls
+        send(app_split, event("upload", "file"))
+        send(app_split, event("attachment", text="分析附件"))
+        assert main.calls == 1
+        result = {k: {"quote": "", "finding": "待核对", "action": "补原始记录"} for k in QUALITY_SECTIONS}
+        with patch.object(main, "complete_json", return_value=result) as review:
+            send(app_split, event("review", text="审核8D报告：终检黑屏"))
+            assert review.call_args.kwargs["purpose"] == "document_report"
+        with patch.object(main, "complete_json", return_value=_brief()) as report, \
+                patch.object(feishu, "upload_pptx", create=True, side_effect=feishu.upload_docx):
+            send(app_split, event("make", text="终检发现2件黑屏，生成8D报告PPT"))
+            assert report.call_args.kwargs["purpose"] == "quality_slides"
+        assert ordinary.call_count == 1
+        ordinary.side_effect = DeepSeekError("offline")
+        send(app_split, event("ask-failure", text="演示 PFMEA 如何检查定位销？"))
+        assert "重试" in feishu.replies[-1][1] and main.calls == 1
+
+
+def test_production_provider_split_is_opt_in_and_secrets_stay_out_of_repr(tmp_path):
+    from feishu_rag.config import Settings, ConfigError
+    from feishu_rag.long_connection import _create_message_resources
+
+    env = {"RAG_DB_PATH": str(tmp_path / "instance.db"), "FEISHU_APP_ID": "test",
+           "FEISHU_APP_SECRET": "fake-app", "RAG_LLM_PROVIDER": "minimax",
+           "MINIMAX_API_KEY": "fake-primary", "DEEPSEEK_API_KEY": "fake-secondary"}
+    for split in (False, True):
+        cfg = Settings.from_env(dict(env, RAG_QA_PROVIDER="deepseek" if split else ""))
+        store, rag = _create_message_resources(cfg)
+        try:
+            assert rag.llm.model == cfg.deepseek_chunk_model == "MiniMax-M4"
+            assert rag.qa_llm.model == ("deepseek-v4-flash" if split else "MiniMax-M4")
+            assert (rag.qa_llm is rag.llm) == (not split)
+            assert "fake-primary" not in repr(cfg) and "fake-secondary" not in repr(cfg)
+        finally:
+            store.close()
+    for bad in [{"DEEPSEEK_API_KEY": ""}, {"DEEPSEEK_BASE_URL": "https://unknown.invalid"},
+                {"RAG_QA_PROVIDER": "external"}]:
+        with pytest.raises(ConfigError):
+            Settings.from_env({**env, "RAG_QA_PROVIDER": "deepseek", **bad})

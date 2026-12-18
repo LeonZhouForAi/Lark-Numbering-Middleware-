@@ -66,6 +66,9 @@ class Settings:
     rag_faq_preheat_max_per_space: int = 10
     rag_faq_preheat_workers: int = 2
     rag_faq_preheat_max_retries: int = 1
+    qa_api_key: str = field(default="", repr=False)
+    qa_base_url: str = ""
+    qa_model: str = ""
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "Settings":
@@ -188,7 +191,18 @@ class Settings:
         if provider not in {"deepseek", "minimax"}:
             raise ConfigError("RAG_LLM_PROVIDER 仅支持 deepseek、minimax")
         minimax = provider == "minimax"
+        qa_provider = env.get("RAG_QA_PROVIDER", "").strip().lower()
+        if qa_provider not in {"", "deepseek"}:
+            raise ConfigError("RAG_QA_PROVIDER 仅支持留空或 deepseek")
+        split = minimax and qa_provider == "deepseek"
+        qa_url = env.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").strip().rstrip("/")
+        qa_model = env.get("DEEPSEEK_MODEL", "deepseek-v4-flash").strip()
+        if split and (qa_url not in {"https://api.deepseek.com", "https://api.deepseek.com/v1"} or not qa_model):
+            raise ConfigError("分流需要 DeepSeek 官方接口及有效模型名")
         return cls(
+            qa_api_key=_required(env, "DEEPSEEK_API_KEY") if split else "",
+            qa_base_url=qa_url if split else "",
+            qa_model=qa_model if split else "",
             deepseek_api_key=_required(env, "MINIMAX_API_KEY" if minimax else "DEEPSEEK_API_KEY"),
             feishu_app_id=_required(env, "FEISHU_APP_ID"),
             feishu_app_secret=_required(env, "FEISHU_APP_SECRET"),

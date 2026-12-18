@@ -34,7 +34,7 @@ from .attachment_tasks import ATTACHMENT_CONTROLS
 from .config import Settings
 from .faq import FaqService
 from .feishu_client import FeishuClient
-from .llm import DeepSeekClient
+from .llm import qa_client, DeepSeekClient
 from .logging_utils import configure_logging
 from .quality_learning import study_request
 from .quality_lookup import quality_lookup
@@ -279,6 +279,7 @@ def _create_message_resources(
                 retry_policy=retry_policy,
                 usage_sink=store,
             ),
+            qa_llm=qa_client(settings, store, retry_policy),
             top_k=settings.rag_top_k,
             min_relevance=settings.rag_min_relevance,
             question_max_chars=settings.rag_question_max_chars,

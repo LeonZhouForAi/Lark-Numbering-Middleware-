@@ -17,7 +17,7 @@ from .attachment_tasks import ATTACHMENT_CONTROLS, AttachmentAnalysis, Attachmen
 from .config import ConfigError, Settings
 from .faq import FaqService
 from .feishu_client import FeishuAPIError, FeishuClient, FeishuReplyNotSentError
-from .llm import DeepSeekClient, DeepSeekError
+from .llm import qa_client, DeepSeekClient, DeepSeekError
 from .quality_lookup import quality_lookup
 from .quality_learning import STEPS, study_answer, study_request
 from .rag import RagAnswer, RagResponseError, RagService, UPDATING_ANSWER, is_knowledge_document_lookup
@@ -632,6 +632,7 @@ def create_app(
             rag = rag or RagService(
                 store,
                 llm,
+                qa_llm=qa_client(settings, store, retry_policy),
                 top_k=settings.rag_top_k,
                 min_relevance=settings.rag_min_relevance,
                 question_max_chars=settings.rag_question_max_chars,

@@ -223,6 +223,7 @@ class RagService:
         rate_limit_per_day: int = 200,
         faq_service: FaqService | None = None,
         exact_query_service: ExactQueryService | None = None,
+        qa_llm=None,
     ):
         if question_max_chars < 1:
             raise ValueError("question_max_chars 必须大于 0")
@@ -233,6 +234,7 @@ class RagService:
             raise ValueError("rate limits must be non-negative integers")
         self.store = store
         self.llm = llm
+        self.qa_llm = llm if qa_llm is None else qa_llm
         self.top_k = top_k
         self.min_relevance = min_relevance
         self.question_max_chars = question_max_chars
@@ -561,7 +563,7 @@ class RagService:
                 system_prompt = system_prompt.replace("且只能包含", "必须包含") + (
                     "另加 evidence_quotes 字段，以字符串列表逐字引用支撑回答的原文短句。"
                     "各项结论须有依据，无法核实则返回 insufficient。")
-            response = self.llm.complete_json(system_prompt, user_prompt, purpose="answer")
+            response = self.qa_llm.complete_json(system_prompt, user_prompt, purpose="answer")
             quotes = None
             if quality_qa and isinstance(response, dict):
                 response = response.copy()
@@ -835,7 +837,7 @@ class RagService:
             notice = f"【待确认】{title.removesuffix('.md')} 中未核实该项依据。可回复“原文”核对。"
             fallback = RagAnswer("\n".join([*warnings, notice]), [], "insufficient", knowledge_revision=revision)
         try:
-            result = self.llm.complete_json(rules, json.dumps(data, ensure_ascii=False), purpose="answer")
+            result = self.qa_llm.complete_json(rules, json.dumps(data, ensure_ascii=False), purpose="answer")
         except DeepSeekError:
             return RagAnswer("来料规范查询暂未完成，请稍后重试或回复“原文”。", [], "insufficient")
         if self.store.knowledge_revision() != revision:

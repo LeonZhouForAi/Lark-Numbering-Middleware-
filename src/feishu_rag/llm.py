@@ -223,3 +223,11 @@ class DeepSeekClient:
         if not isinstance(result, dict):
             raise DeepSeekError("DeepSeek JSON 输出必须是对象")
         return result
+
+
+def qa_client(settings, store, retry_policy):
+    """Only ordinary knowledge requests opt into a second provider. No cross-provider retry."""
+    if not settings.qa_api_key:
+        return None
+    return DeepSeekClient(settings.qa_api_key, settings.qa_base_url, settings.qa_model,
+                          retry_policy=retry_policy, usage_sink=store)
