@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
+from .document_metadata import bom_model
 from .feishu_client import FeishuClient
 from .chunker import chunk_text
 from .ingest import Section, extract_sections
@@ -204,7 +205,7 @@ def sync_wiki_space(
                 if object_type == "file":
                     suffix = Path(title).suffix.lower()
                     if suffix == ".dwg" or (suffix in {".xlsx", ".xls"} and
-                            re.search(r"控制计划|check[ _-]*sheet", title, re.I)):
+                            (bom_model(title) or re.search(r"控制计划|check[ _-]*sheet", title, re.I))):
                         source_id = f"feishu:{space_id}:{node_token}"
                         checksum = hashlib.sha256((title + ":" + object_token).encode()).hexdigest()
                         prepared_updates.append(PreparedDocument(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date
@@ -16,6 +17,18 @@ _DOCUMENT_CODE_RE = re.compile(
 )
 _VERSION_RE = re.compile(r"(?<![A-Z0-9])([A-Z]\d+)\s*$", re.IGNORECASE)
 _COMPACT_DATE_RE = re.compile(r"(?<!\d)((?:19|20)\d{6})(?!\d)")
+
+
+_BOM_LABEL = r"(?:BOM(?:清单|表)?|(?:BOM)?(?:多阶)?(?:材料用量清单|物料(?:用量)?清单))"
+_BOM_MODEL = r"(?:LCM)?(?:HJR)?(\d{6})D?"
+
+
+def bom_model(title: str) -> str:
+    """Match a model-specific parts list, not an application, cost sheet or draft."""
+    stem = re.sub(r"[\s_-]", "", unicodedata.normalize("NFKC", title).upper())
+    stem = re.sub(r"(?:\(\d+\))?(?:\.XLSX?)?$", "", stem)
+    match = re.fullmatch(rf"{_BOM_LABEL}{_BOM_MODEL}|{_BOM_MODEL}的?{_BOM_LABEL}", stem)
+    return (match[1] or match[2]) if match else ""
 
 
 @dataclass(frozen=True)

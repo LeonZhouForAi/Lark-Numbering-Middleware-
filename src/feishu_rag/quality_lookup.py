@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from .document_metadata import bom_model
 from .report_draft import references_attachment
 from .store import quality_part_numbers
 
@@ -134,6 +135,10 @@ def quality_lookup(question, previous=()):
     q = re.sub(r"\s+", "", normalized)
     if re.search(r"审核|审查|评审|生成|撰写|编写|制作|修改|刚上传|这份附件", q):
         return None
+    requested = re.sub(r"^(?:搜索一下|搜索|请|帮我|查找|查询|查一下|打开|调出|提供)+", "", q)
+    bom = bom_model(re.sub(r"(?:原件|原文|全文|文件|附件)$", "", requested))
+    if bom:
+        return bom, "bom", ""
     file_request = re.fullmatch(r"(.{3,90}?)调出附件", q)
     if file_request and "CHECK" in file_request[1] and "SHEET" in file_request[1]:
         return "", "check_sheet", file_request[1]
@@ -179,6 +184,8 @@ def quality_lookup(question, previous=()):
         if prior_model and tail == "SIP":
             return prior_model, "model_sip", ""
         return "", "sip", ""
+    if not part and re.fullmatch(r"BOM(?:原件|原文|全文|附件)", requested):
+        return prior_model, "bom", ""
     if not part and catalog in {"BOM", "BOM多阶材料用量", "多阶材料用量", "物料", "物料用量"} and (
         catalog == "BOM" or "清单" in tail
     ):
@@ -186,6 +193,8 @@ def quality_lookup(question, previous=()):
     if catalog == "PFMEA":
         return part or prior_model, "pfmea", ""
 
+    if old_kind == "bom" and q in {"原件", "原文", "全文"}:
+        return old_part, "bom", ""
     if old_kind in {"fixture", "screw"} and q in {"原文", "全文"}:
         return old_part, old_kind, "原文"
     if old_kind == "fixture" and q in {*_INSTRUCTION_SECTIONS, "重点管理", "操作步骤"}:

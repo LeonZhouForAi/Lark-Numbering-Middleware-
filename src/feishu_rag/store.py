@@ -26,7 +26,7 @@ from .models import (
     SearchResult,
     StructuredFact,
 )
-from .document_metadata import extract_document_metadata
+from .document_metadata import bom_model, extract_document_metadata
 from .fulltext import CONVERTER_VERSION, exact_title_key, matching_documents
 
 
@@ -972,7 +972,7 @@ class IndexStore:
         topic_key = re.sub(r"\s+", "", _normalize(topic))
         titles: dict[str, str] = {}
         for (title,) in self.connection.execute(sql + " ORDER BY title,source_id", params):
-            if part and part not in quality_part_numbers(title):
+            if part and part not in quality_part_numbers(title) and not (originals and bom_model(title) == part):
                 continue
             key = re.sub(r"\s+", "", _normalize(title))
             if topic_key not in key:
@@ -1016,6 +1016,8 @@ class IndexStore:
 
         )
         filters = "WHERE d.lifecycle_state='current' AND d.parser_version " + ("=" if originals else "!=") + " 'wiki-original-v1'"
+        filters += (" AND NOT EXISTS (SELECT 1 FROM document_versions v "
+                    "WHERE v.source_id=d.source_id AND v.lifecycle_state!='current')")
         parameters = ()
         if allowed is not None:
             parameters = tuple(sorted(allowed))

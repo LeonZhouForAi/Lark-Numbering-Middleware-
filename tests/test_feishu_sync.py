@@ -1057,3 +1057,26 @@ def test_original_wiki_file_is_searchable_then_removed_on_sync(tmp_path):
         assert not store.part_catalog("140025", "图纸", None, originals=True)
     finally:
         store.close()
+
+
+def test_wiki_bom_sync_indexes_only_named_original_and_prunes(tmp_path):
+    from unittest.mock import Mock
+    store = IndexStore(tmp_path / "bom.db")
+    client = Mock()
+    names = ["BOM多阶材料用量清单731024D.xlsx", "731025D 物料清单.xls",
+             "BOM申请说明.xlsx", "另存草稿BOM731024D.xlsx", "BOM成本报价.xlsx",
+             "BOM多阶材料用量清单731024D.xlsx.bak"]
+    page = {"items": [dict(node_token=f"bom{i}", obj_token=f"obj{i}", obj_type="file",
+                           title=t, has_child=False) for i, t in enumerate(names)], "has_more": False}
+    client.list_wiki_nodes.return_value = {"data": page}
+    try:
+        result = sync_wiki_space("quality", client, store, preheat_enabled=False)
+        assert result.indexed == 2 and set(store.part_catalog("", "", None, originals=True)) == set(names[:2])
+        assert not store.part_catalog("", "", None)
+        client.download_file.assert_not_called()
+        assert not store.connection.execute("select count(*) from chunks").fetchone()[0]
+        page["items"] = []
+        sync_wiki_space("quality", client, store, preheat_enabled=False)
+        assert not store.part_catalog("", "", None, originals=True)
+    finally:
+        store.close()

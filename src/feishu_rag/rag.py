@@ -9,6 +9,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
+from .document_metadata import bom_model
 from .faq import FaqService
 from .exact_query import ExactQueryService
 from .fulltext import (
@@ -412,6 +413,8 @@ class RagService:
             return RagAnswer(QUALITY_GUIDE, [])
         fulltext_request = parse_fulltext_request(question)
         if fulltext_request is not None:
+            if isinstance(self.store, IndexStore) and (model := bom_model(fulltext_request.target)):
+                return self.answer_quality_lookup((model, "bom", ""), scope)
             return self._answer_fulltext(fulltext_request, scope)
         named_document = self.answer_named_document(question, scope)
         if named_document is not None:
@@ -1090,6 +1093,10 @@ class RagService:
             if refs:
                 note += "\n以下文件工程名含该料号，仅作关联参考，不能据此认定为专用标准：\n" + "\n".join(refs[:8]) + "\n"
             return text_if_current(f"{label}：未核实该型号适用的受控 SIP，不能给出判定值。{note}通用标准须经适用性确认。可发送短编号查阅。", "missing")
+        if kind == "bom":
+            links = self._bom_links(part, scope)
+            if links:
+                return text_if_current(links)
         if kind in {"drawing", "bom", "spec"}:
             label, terms = {
                 "drawing": ("受控图纸", ("图纸",)),
@@ -1149,6 +1156,11 @@ class RagService:
             ]
             if revision != self.store.knowledge_revision():
                 continue
+            bom = self._bom_links(part, scope) if part and not topic else ""
+            if revision != self.store.knowledge_revision():
+                continue
+            if bom and not titles:
+                return RagAnswer(bom, [], knowledge_revision=revision)
             if not titles and not part and topic == "控制计划":
                 return RagAnswer("未找到可访问的现行控制计划，请提供型号或文件编号。", [], "missing")
             if not titles:
@@ -1159,6 +1171,8 @@ class RagService:
             count = f"共 {len(titles)} 份" + ("，列出前 15 份" if len(titles) > 15 else "")
             if part and not topic:
                 originals = self.store.part_catalog(part, "", scope, originals=True)
+                if bom:
+                    lines.extend(["", bom])
                 for kind, term in (("control", "控制计划"), ("drawing", "图纸")):
                     rows = [row for name in originals if term in name for row in
                             self.store.fulltext_candidates(name, scope, originals=True, exact_only=True)]
@@ -1180,6 +1194,14 @@ class RagService:
             )
         return RagAnswer(UPDATING_ANSWER, [], "insufficient")
 
+    def _bom_links(self, part, scope):
+        # Only return a link governed by the wiki ACL. Never copy a BOM into a chat attachment.
+        names = self.store.part_catalog(part, "", scope, originals=True)
+        rows = [row for name in names if bom_model(name)
+                for row in self.store.fulltext_candidates(name, scope, originals=True, exact_only=True)
+                if row["title"] == name]
+        return self._original_links(rows, "bom")
+
     def _original_links(self, originals, kind):
         links = []
         suffixes = (".dwg",) if kind == "drawing" else (".xlsx", ".xls")
@@ -1199,6 +1221,9 @@ class RagService:
                         "", question.strip()).strip(" 《》?？。")
         plan = re.fullmatch(r"HBW-(?:[A-Z0-9]+-)+\d{3}\s*[A-Z]\d+\s*(?:HJR)?\d{6}D?\s*控制计划"
                             r"(?:[(（]\d+[)）])?(?:\.xlsx?)?", target, re.I)
+        if original_bom := bom_model(target):
+            # Look for the original before considering an identically titled Markdown conversion.
+            return self.answer_quality_lookup((original_bom, "bom", ""), scope)
         if plan:
             revision = self.store.knowledge_revision()
             originals = self.store.fulltext_candidates(target, scope, originals=True, exact_only=True)

@@ -1845,3 +1845,65 @@ def test_production_provider_split_is_opt_in_and_secrets_stay_out_of_repr(tmp_pa
                 {"RAG_QA_PROVIDER": "external"}]:
         with pytest.raises(ConfigError):
             Settings.from_env({**env, "RAG_QA_PROVIDER": "deepseek", **bad})
+
+
+def _add_bom_original(store, title="BOM多阶材料用量清单731024D.xlsx", node="sheetBom"):
+    store.apply_document_snapshot([PreparedDocument(
+        "feishu:quality:" + node, title, "wiki/quality/" + node, node, (), "quality",
+        parser_version="wiki-original-v1")])
+
+
+@pytest.mark.parametrize("query", ["BOM多阶材料用量清单731024D", "731024 BOM", "731024D物料清单",
+                                   "HJR731024D的BOM", "BOM731024D", "BOM多阶材料用量清单731024D.xlsx",
+                                   "搜索一下BOM多阶材料用量清单731024D", "731024D的BOM原件",
+                                   "BOM多阶材料用量清单731024D全文", "请提供731024D的BOM"])
+def test_bom_routes_to_visible_original_before_copy(app, query):
+    title = "BOM多阶材料用量清单731024D.md"
+    app[0].apply_document_snapshot([PreparedDocument(
+        "copy", title, "copy", "copy", (Chunk("c", "copy", title, "不能替代原件"),), markdown="不能替代原件")])
+    _add_bom_original(app[0])
+    _add_bom_original(app[0], "BOM多阶材料用量清单731025D.xlsx", "wrongPart")
+    send(app, event("original", text=query))
+    reply = app[2].replies[-1][1]
+    assert "https://www.feishu.cn/wiki/sheetBom" in reply and "731024D.xlsx" in reply
+    assert "wrongPart" not in reply and "不能替代原件" not in reply
+    assert not app[2].files and not app[1].calls
+
+
+def test_bom_followup_keeps_model_and_permissions(app):
+    _quality_library(app)
+    _add_bom_original(app[0])
+    _add_bom_original(app[0], "731025D 多阶材料用量清单.xlsx", "otherBom")
+    for i, query in enumerate(["731024", "731024SIP", "通用", "SIP", "BOM"]):
+        send(app, event(f"bom-{i}", text=query))
+        if i in (0, 4):
+            reply = app[2].replies[-1][1]
+            assert "wiki/sheetBom" in reply and "otherBom" not in reply
+    standalone = app[3].answer("BOM").text
+    assert "多份" in standalone and "otherBom" in standalone
+    hidden = RetrievalScope(frozenset({"hidden"}))
+    for query in ("731024", "BOM", "BOM多阶材料用量清单731024D.xlsx"):
+        text = app[3].answer(query, hidden).text
+        assert "sheetBom" not in text and "731024D.xlsx" not in text
+    assert not app[1].calls
+
+
+def test_bom_original_only_and_tombstone(app):
+    _add_bom_original(app[0])
+    assert "wiki/sheetBom" in app[3].answer("731024").text
+    assert "sheetBom" not in app[3].answer("731027BOM").text
+    app[0].apply_document_snapshot([], prune_prefix="feishu:quality:", retained=set())
+    assert "sheetBom" not in app[3].answer("731024D BOM").text
+
+
+def test_bom_preserves_current_duplicates_but_does_not_link_superseded_originals(app):
+    for node in ("a", "b", "old"):
+        _add_bom_original(app[0], node=node)
+    with app[0].connection as db:
+        db.execute("UPDATE document_versions SET lifecycle_state='superseded' WHERE source_id='feishu:quality:old'")
+    for reply in (app[3].answer("731024BOM").text, app[3].answer("BOM多阶材料用量清单731024D全文").text):
+        assert "多份" in reply and "wiki/a" in reply and "wiki/b" in reply and "wiki/old" not in reply
+    for i, query in enumerate(["731024", "BOM原件", "原文", "全文"]):
+        send(app, event(f"bom-links-{i}", text=query))
+        assert "wiki/a" in app[2].replies[-1][1]
+    assert not app[1].calls
