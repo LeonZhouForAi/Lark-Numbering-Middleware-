@@ -1378,3 +1378,72 @@ def test_ppt_retry_suffix_is_not_a_case_record():
 def test_8d_inline_counts_require_unambiguous_roles(record, expected):
     from feishu_rag.company_8d import _inline_counts
     assert _inline_counts(record) == expected
+
+
+@pytest.mark.parametrize("query", ["审核报告问题", "审核附件中的8D报告", "请帮我审核这份报告", "审核PPT"])
+def test_review_company_ppt_routes_to_compact_review(app, query):
+    from feishu_rag.report_document import QUALITY_SECTIONS
+
+    text = ("## 第1页\n示例屏 8D分析改善报告\n## 第3页\nD1.异常描述 | \n抽检32件，气泡6件\n"
+            "## 第12页\nD4.原因分析    | 原因结论\n尚无已验证的发生原因\nD8.成果分享")
+    with patch("feishu_rag.web.parse_attachment", return_value=ParsedAttachment(text)):
+        send(app, event("report-ppt", "file", filename="示例报告.pptx"))
+    result = {key: {"quote": "", "finding": "待核对", "action": "补充原始记录"} for key in QUALITY_SECTIONS}
+    result["问题描述"] = {"quote": "抽检32件，气泡6件", "finding": "仅样本比例", "action": "补充样本编号"}
+    with patch.object(app[1], "complete_json", return_value=result) as model:
+        send(app, event("review-ppt", text=query))
+    assert model.call_count == 1 and model.call_args.kwargs["purpose"] == "document_report"
+    assert app[2].files[0][0].endswith(".docx")
+    body = report_text(report_doc(app[2]))
+    assert "第3页" in body and "补充样本编号" in body and all(k in body for k in result)
+
+
+@pytest.mark.parametrize("line", [
+    "D1.异常描述 | https://example.com", "D1.异常描述/secret", "D1.异常描述.com",
+    "D4.原因分析 | 密码：P@ssw0rd", "D2.示例", "D3.临时对策:8888", "D4.原因分析 | 10.1.1.1",
+])
+def test_review_headings_do_not_allow_links_or_secrets(app, line):
+    assert RagService._unsafe_report_text("D1.异常描述 | \n" + line)
+    with patch("feishu_rag.web.parse_attachment", return_value=ParsedAttachment("8D分析报告\n" + line)):
+        send(app, event("external", "file", filename="不安全报告.pptx"))
+    send(app, event("review", text="审核报告问题"))
+    assert not app[2].files and not app[1].calls
+
+
+def test_company_review_accepts_only_matching_section_titles():
+    lines = ["D1.异常描述 |", "D2.成立团队", "D3.临时对策    |", "D4.原因分析 | 根因排查",
+             "D5.改善措施", "D6.效果追踪", "D7.标准化", "D8.成果分享"]
+    assert not RagService._unsafe_report_text("\n".join(lines))
+    assert RagService._unsafe_report_text("D1.成果分享")
+    assert RagService._unsafe_report_text("D8.成果分享?redirect")
+
+
+def test_implicit_report_review_while_upload_pending(app):
+    from feishu_rag.report_document import QUALITY_SECTIONS
+
+    reply = {key: {"quote": "", "finding": "待核对", "action": "补原始记录"} for key in QUALITY_SECTIONS}
+    app[2].on_download = lambda: send(app, event("review-in-flight", text="审核报告问题"))
+    with patch.object(app[1], "complete_json", return_value=reply) as model, patch(
+            "feishu_rag.web.parse_attachment", return_value=ParsedAttachment("8D分析报告\nD1.异常描述\n不良现象为黑屏")):
+        send(app, event("pptx-input", "file", filename="试验.pptx"))
+    messages = [text for mid, text in app[2].replies if mid == "review-in-flight"]
+    assert "正在处理" in messages[0] and "file-output" in messages
+    assert model.call_count == 1 and model.call_args.kwargs["purpose"] == "document_report"
+
+
+@pytest.mark.parametrize("source", ["1-2,4", [1, 2, 4], "2、4", 2])
+def test_review_can_ground_model_line_ranges(app, source):
+    from feishu_rag.report_document import QUALITY_SECTIONS
+
+    text = "## 第3页\nD1.异常描述 |\n抽检32件，气泡6件\n## 第4页\n照片\n待补异常照片"
+    with patch("feishu_rag.web.parse_attachment", return_value=ParsedAttachment(text)):
+        send(app, event("ppt", "file", filename="8D报告.pptx"))
+    reply = {k: {"source": source, "finding": "已有样本记录", "action": "补判定依据"} for k in QUALITY_SECTIONS}
+    with patch.object(app[1], "complete_json", return_value=reply):
+        send(app, event("review", text="审核报告问题"))
+    body = report_text(report_doc(app[2]))
+    assert "第3页" in body and "抽检32件，气泡6件" in body
+    reply["问题描述"]["source"] = "2-999999999"
+    with patch.object(app[1], "complete_json", return_value=reply):
+        send(app, event("invalid", text="审核附件中的8D报告"))
+    assert len(app[2].files) == 1 and "未匹配原文" in app[2].replies[-1][1]

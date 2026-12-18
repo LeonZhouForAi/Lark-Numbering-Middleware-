@@ -20,7 +20,7 @@ from .quality_lookup import quality_lookup
 from .quality_learning import STEPS, study_answer, study_request
 from .rag import RagAnswer, RagService, UPDATING_ANSWER, is_knowledge_document_lookup
 from .report_draft import parse_report_request
-from .report_document import parse_document_request
+from .report_document import attachment_review_request, parse_document_request
 from .retry import RetryPolicy
 from .store import IndexStore
 
@@ -150,9 +150,9 @@ def _reply_to_deferred_review(workspace, rag, feishu, actor, chat, pending):
         if current and current["id"] == task_id:
             feishu.reply_text(message_id, "PPT 未能完成处理，未执行自动审核。请核对上传提示后重新上传。")
         return
-    document = parse_document_request(pending["prompt"])
+    task = workspace.active(actor, chat)
+    document = parse_document_request(pending["prompt"]) or attachment_review_request(pending["prompt"], task)
     if document and document.review and document.attachment:
-        task = workspace.active(actor, chat)
         if not task or (task["id"], task["revision"]) != (task_id, revision):
             return
         answer = rag.answer_document(document, task=task)
@@ -382,7 +382,12 @@ def handle_event(
                             answer = RagAnswer("PPT 正在处理，完成后会自动审核并回复这条消息。" if ppt_review == "queued"
                                                else "这份 PPT 已有审核请求排队，处理完成后会回复原请求。", [])
                         else:
-                            answer = AttachmentAnalysis(workspace, rag).answer(actor_id, chat_id, question, message_id)
+                            task = workspace.active(actor_id, chat_id)
+                            review = attachment_review_request(question, task)
+                            if review:
+                                answer = rag.answer_document(review, task=task)
+                            else:
+                                answer = AttachmentAnalysis(workspace, rag).answer(actor_id, chat_id, question, message_id)
             if answer is None:
                 answer = rag.answer(question)
             answer_text = answer.text

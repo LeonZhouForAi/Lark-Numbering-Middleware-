@@ -128,6 +128,11 @@ _NUMERIC_CITATION_RE = re.compile(r"\[\s*\d+\s*\]")
 _URL_RE = re.compile(
     r"(?i)(?:\b[a-z][a-z0-9+.-]*://|//\S+|\bwww\.)"
 )
+# Only standalone, numbered company 8D headings are exempt from the bare-domain check.
+_REPORT_HEADING = re.compile(
+    r"(?m)^[ \t]*(?:D1\.异常描述|D2\.成立团队|D3\.临时对策|D4\.原因分析|"
+    r"D5\.改善措施|D6\.效果追踪|D7\.标准化|D8\.成果分享)(?=[ \t]*(?:\||$))"
+)
 _BARE_DOMAIN_RE = re.compile(
     r"(?i)(?:[a-z0-9\u3400-\u9fff](?:[a-z0-9\u3400-\u9fff-]{0,62}"
     r"[a-z0-9\u3400-\u9fff])?\.)+"
@@ -645,7 +650,8 @@ class RagService:
     def _unsafe_report_text(text: str) -> bool:
         normalized = unicodedata.normalize("NFKC", report_plain(text))
         compact = re.sub(r"[\s`*_\-\"'“”‘’「」『』]+", "", normalized)
-        return bool(RagService._has_unsafe_secret(normalized, compact) or RagService._has_unsafe_url(normalized)
+        return bool(RagService._has_unsafe_secret(normalized, compact)
+                    or RagService._has_unsafe_url(_REPORT_HEADING.sub("", normalized))
                     or _MARKDOWN_LINK_RE.search(normalized) or _MARKDOWN_REFERENCE_RE.search(normalized))
 
     def answer_document(self, request: ReportRequest, scope: RetrievalScope | None = None,
