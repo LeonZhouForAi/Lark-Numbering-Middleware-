@@ -7,6 +7,8 @@ import hmac
 import json
 import logging
 import re
+import threading
+import time
 from dataclasses import replace
 from typing import Any
 
@@ -15,10 +17,10 @@ from .attachment_tasks import ATTACHMENT_CONTROLS, AttachmentAnalysis, Attachmen
 from .config import ConfigError, Settings
 from .faq import FaqService
 from .feishu_client import FeishuAPIError, FeishuClient, FeishuReplyNotSentError
-from .llm import DeepSeekClient
+from .llm import DeepSeekClient, DeepSeekError
 from .quality_lookup import quality_lookup
 from .quality_learning import STEPS, study_answer, study_request
-from .rag import RagAnswer, RagService, UPDATING_ANSWER, is_knowledge_document_lookup
+from .rag import RagAnswer, RagResponseError, RagService, UPDATING_ANSWER, is_knowledge_document_lookup
 from .report_draft import investigation_input, parse_report_request
 from .report_document import attachment_review_request, parse_document_request
 from .retry import RetryPolicy
@@ -45,6 +47,42 @@ ATTACHMENT_HELP = (
     "发送“清空附件”或“结束本次任务”可清空。生成后再上传新附件会开始新任务。"
     "群聊中的回复仍对群成员可见，任务隔离不等于群消息保密。资料均为待人工核对草稿。"
 )
+
+
+_NOTICE_DELAYS = (5, 30, 60)
+_IN_PROGRESS = set()
+_PROGRESS_LOCK = threading.Lock()
+
+
+class _Progress:
+    """The timer sees only stage names, never chat text, model output or a SQLite connection."""
+
+    def __init__(self, client, mid, phase):
+        self.client, self.mid, self.phase = client, mid, phase
+        self.delays = _NOTICE_DELAYS
+        self.started = time.monotonic()
+        self.done = threading.Event()
+        self.worker = threading.Thread(target=self._notify, daemon=True)
+        self.worker.start()
+
+    def _notify(self):
+        for delay in self.delays:
+            if self.done.wait(max(0, self.started + delay - time.monotonic())):
+                return
+            text = f"【进度】{self.phase}，请勿重复提交。"
+            if delay >= 30:
+                text = f"【进度】已等待 {delay} 秒，{self.phase}，结果会回复到本条消息。"
+            try:
+                self.client.reply_text(self.mid, text)
+            except Exception as exc:
+                logger.warning("progress_failed error_type=%s", type(exc).__name__)
+
+    def stop(self):
+        self.done.set()
+        self.worker.join()
+        elapsed = time.monotonic() - self.started
+        if elapsed >= 5:
+            logger.info("slow_task phase=%s elapsed_ms=%d", self.phase, elapsed * 1000)
 
 
 def _fulltext_is_current(answer: Any, store: Any, workspace=None, actor=None, chat=None) -> bool:
@@ -158,7 +196,11 @@ def _reply_to_deferred_review(workspace, rag, feishu, actor, chat, pending):
     if document and document.review and document.attachment:
         if not task or (task["id"], task["revision"]) != (task_id, revision):
             return
-        answer = rag.answer_document(document, task=task)
+        progress = _Progress(feishu, message_id, "已读入附件，正在审核报告")
+        try:
+            answer = rag.answer_document(document, task=task)
+        finally:
+            progress.stop()
         if not workspace.task_snapshot_valid(actor, chat, task_id, revision):
             return
         if answer.docx and _fulltext_is_current(answer, rag.store, workspace, actor, chat):
@@ -174,9 +216,13 @@ def _reply_to_deferred_review(workspace, rag, feishu, actor, chat, pending):
             return
         feishu.reply_text(message_id, answer.text)
         return
-    answer = AttachmentAnalysis(workspace, rag).answer(
-        actor, chat, pending["prompt"], message_id, expected_task=(task_id, revision),
-    )
+    progress = _Progress(feishu, message_id, "已读入附件，正在分析材料")
+    try:
+        answer = AttachmentAnalysis(workspace, rag).answer(
+            actor, chat, pending["prompt"], message_id, expected_task=(task_id, revision),
+        )
+    finally:
+        progress.stop()
     if (not answer or answer.task_id != task_id
             or not _fulltext_is_current(answer, rag.store, workspace, actor, chat)):
         return
@@ -335,6 +381,7 @@ def handle_event(
     workspace = None
     ppt_upload = False
     ppt_review = None
+    progress = request_key = None
     try:
         allowed = not overloaded
         if overloaded:
@@ -353,10 +400,25 @@ def handle_event(
             if not allowed:
                 answer_text = RATE_LIMIT_ANSWER
                 status = "rate_limited"
+        if allowed and actor_id and isinstance(chat_id, str) and chat_id.strip() and not trusted_control:
+            if question and len(question) <= getattr(rag, "question_max_chars", 2000):
+                key = hashlib.sha256(json.dumps([actor_id, chat_id, question]).encode()).digest()
+                with _PROGRESS_LOCK:
+                    if key in _IN_PROGRESS:
+                        allowed = False
+                        answer_text = "上一条相同请求仍在处理，结果将回复到原消息，本次未重复执行。"
+                    else:
+                        _IN_PROGRESS.add(key)
+                        request_key = key
+            if allowed and (request_key or attachment):
+                phase = "正在读取附件" if attachment else "正在检索并核对资料"
+                progress = _Progress(feishu, message_id, phase)
         if allowed:
             valid_question = bool(question and len(question) <= getattr(rag, "question_max_chars", 2000))
             document = (parse_document_request(question)
                         if valid_question else None)
+            if progress and (document or _PPT_REVIEW.search(question or "")):
+                progress.phase = "正在整理报告" if document and not document.review else "正在核对报告及证据"
             quality = None
             study = None
             use_attachment = False
@@ -456,6 +518,8 @@ def handle_event(
         docx = getattr(answer, "docx", None)
         pptx = getattr(answer, "pptx", None)
         report_file = docx is not None or pptx is not None
+        if progress and (report_file or markdown is not None):
+            progress.phase = "正在上传回件"
         if report_file and _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
             try:
                 if pptx is not None:
@@ -468,9 +532,21 @@ def handle_event(
             file_key = feishu.upload_markdown(getattr(answer, "filename", "document.md"), markdown)
         if not _fulltext_is_current(answer, store, workspace, actor_id, chat_id):
             file_key, image_key, answer_text = None, None, UPDATING_ANSWER
+    except (DeepSeekError, RagResponseError) as exc:
+        logger.warning("answer_unavailable error_type=%s", type(exc).__name__)
+        answer_text = ("模型返回的回答未通过核对，请补充查询条件后重试。" if isinstance(exc, RagResponseError)
+                       else "模型服务暂时未能完成回答，请稍后重试。查文件可直接发送文件名或清单名称。")
+        answer = file_key = image_key = None
+        report_file = False
     except Exception:
         release_owned_claim()
         raise
+    finally:
+        if progress:
+            progress.stop()
+        if request_key:
+            with _PROGRESS_LOCK:
+                _IN_PROGRESS.discard(request_key)
     # 回复前用单条 CAS 将租约原子封口；replying 不再允许过期接管。
     # 进程若在封口后崩溃会少回复，但不会让另一工作器重复发送。
     if token_fenced and not begin_message_reply(message_id, owner_token):

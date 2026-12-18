@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import time
+import threading
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -45,6 +46,7 @@ from .web import _actor_id, _message_text, handle_event
 
 
 logger = logging.getLogger(__name__)
+_QUEUE_NOTICE_SECONDS = 5
 
 ResourceFactory = Callable[[], tuple[IndexStore, RagService]]
 
@@ -95,6 +97,7 @@ class AckAfterProcessingClient(LarkWsClient):
         worker_threads: int,
         max_pending_messages: int,
         busy_handler: Callable[[dict], None] | None = None,
+        queue_notice: Callable[[str], None] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -106,12 +109,34 @@ class AckAfterProcessingClient(LarkWsClient):
         self._actor_slots: WeakValueDictionary[str, asyncio.Semaphore] = WeakValueDictionary()
         self._inflight: dict[object, asyncio.Task] = {}
         self._busy_handler = busy_handler
+        self._queue_notice = queue_notice
         self._notifying = False
 
     async def _process(self, payload: bytes, actor: str | None, lane: str, envelope: dict) -> http.HTTPStatus:
         queued_at = time.monotonic()
+        loop = asyncio.get_running_loop()
+        gate = threading.Lock()
+        started = False
+        timer = None
+
+        def notify():
+            with gate:
+                if not started:
+                    try:
+                        self._queue_notice(mid)
+                    except Exception as exc:
+                        logger.warning("queue_notice_failed error_type=%s", type(exc).__name__)
+
+        if lane != "busy" and actor and self._queue_notice:
+            message = envelope["event"].get("message")
+            mid = message.get("message_id") if isinstance(message, dict) else None
+            if isinstance(mid, str) and mid and message.get("message_type") in {"text", "file", "image"}:
+                timer = loop.call_later(_QUEUE_NOTICE_SECONDS, loop.run_in_executor, None, notify)
 
         def handle():
+            nonlocal started
+            with gate:
+                started = True
             wait_ms = int((time.monotonic() - queued_at) * 1000)
             if wait_ms >= 1000:
                 logger.info("message_wait lane=%s wait_ms=%d", lane, wait_ms)
@@ -120,7 +145,6 @@ class AckAfterProcessingClient(LarkWsClient):
             else:
                 self._event_handler._do_without_validation(payload)
 
-        loop = asyncio.get_running_loop()
         try:
             if lane != "regular":
                 await loop.run_in_executor(self._lookup_executor, handle)
@@ -134,6 +158,9 @@ class AckAfterProcessingClient(LarkWsClient):
         except Exception as exc:
             logger.warning("message_handler_failed lane=%s error_type=%s", lane, type(exc).__name__)
             return http.HTTPStatus.INTERNAL_SERVER_ERROR
+        finally:
+            if timer:
+                timer.cancel()
         return http.HTTPStatus.OK
 
     async def _dispatch(self, payload: bytes) -> http.HTTPStatus:
@@ -346,6 +373,7 @@ def run() -> None:
         worker_threads=settings.rag_worker_threads,
         max_pending_messages=settings.rag_max_pending_messages,
         busy_handler=notify_busy,
+        queue_notice=lambda mid: feishu.reply_text(mid, "【进度】请求已排队，将按原消息回复，请勿重复提交。"),
     )
     try:
         client.start()

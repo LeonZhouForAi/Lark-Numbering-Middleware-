@@ -1511,3 +1511,86 @@ def test_pending_case_never_overrides_explicit_or_combines_multiple_cases(app):
     assert "分开" in app[2].replies[-1][1]
     send(app, event("ask-again", text="生成8D报告"))
     assert len(app[2].files) == 1
+
+
+def test_progress_notices_and_final_result_have_stable_order(app, monkeypatch):
+    import threading
+    from feishu_rag import web
+
+    monkeypatch.setattr(web, "_NOTICE_DELAYS", (0.01, 0.02, 0.03), raising=False)
+    notices = threading.Event()
+    client = app[2]
+    post = client.reply_text
+
+    def record(mid, text):
+        post(mid, text)
+        if len(client.replies) == 3:
+            notices.set()
+
+    def slow(question):
+        assert notices.wait(1)
+        return RagAnswer("审核已完成", [])
+
+    client.reply_text = record
+    with patch.object(app[3], "answer", side_effect=slow):
+        send(app, event("slow", text="生成8D报告：发现黑屏"))
+    messages = [t for _, t in client.replies]
+    assert len(messages) == 4 and messages[-1] == "审核已完成"
+    assert all(t.startswith("【进度】") and "黑屏" not in t for t in messages[:3])
+    assert all("报告" in t for t in messages[:3])
+
+
+def test_failed_progress_notice_does_not_abort_or_repeat_calls(app, monkeypatch):
+    import threading
+    from feishu_rag import web
+
+    monkeypatch.setattr(web, "_NOTICE_DELAYS", (0.01,), raising=False)
+    attempted = threading.Event()
+    original = app[2].reply_text
+
+    def notify(mid, text):
+        if text.startswith("【进度】"):
+            attempted.set()
+            raise RuntimeError("delivery unavailable")
+        original(mid, text)
+
+    def slow(question):
+        assert attempted.wait(1)
+        return RagAnswer("完成", [])
+
+    app[2].reply_text = notify
+    with patch.object(app[3], "answer", side_effect=slow) as answer:
+        send(app, event("q", text="查一份资料"))
+    assert app[2].replies == [("q", "完成")] and answer.call_count == 1
+
+
+def test_active_repeat_suppressed_only_for_same_actor_and_chat(app):
+    active = False
+
+    def simulate(query):
+        nonlocal active
+        if not active:
+            active = True
+            send(app, event("same", text=query))
+            send(app, event("other", text=query, owner="user-b"))
+        return RagAnswer("正常结果", [])
+
+    with patch.object(app[3], "answer", side_effect=simulate) as answer:
+        send(app, event("first", text="复杂的品质报告问答"))
+        send(app, event("later", text="复杂的品质报告问答"))
+    assert answer.call_count == 3
+    assert "重复" in dict(app[2].replies)["same"]
+    assert dict(app[2].replies)["other"] == dict(app[2].replies)["later"] == "正常结果"
+
+
+@pytest.mark.parametrize("fault", ["model", "invalid"])
+def test_unavailable_model_has_a_final_reply_without_implicit_retry(app, fault):
+    from feishu_rag.llm import DeepSeekError
+    from feishu_rag.rag import RagResponseError
+
+    exc = DeepSeekError if fault == "model" else RagResponseError
+    with patch.object(app[3], "answer", side_effect=exc("sensitive diagnostic")) as answer:
+        send(app, event("failed-model", text="查询品质问题"))
+        assert send(app, event("failed-model", text="查询品质问题"))["status"] == "duplicate"
+    assert len(app[2].replies) == 1 and answer.call_count == 1
+    assert "sensitive" not in app[2].replies[0][1] and "重试" in app[2].replies[0][1]

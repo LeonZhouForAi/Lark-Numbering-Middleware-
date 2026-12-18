@@ -484,6 +484,7 @@ def test_run_configures_and_shuts_down_ack_adapter() -> None:
         worker_threads=7,
         max_pending_messages=9,
         busy_handler=ANY,
+        queue_notice=ANY,
     )
     client.start.assert_called_once_with()
     client.shutdown.assert_called_once_with()
@@ -686,4 +687,39 @@ async def test_last_slot_accepts_lookup_while_other_messages_are_saturated():
     finally:
         release.set()
         await task
+        client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_queue_progress_requires_real_wait_and_precedes_processing(monkeypatch):
+    entered, release, notice = threading.Event(), threading.Event(), threading.Event()
+    events = []
+
+    class Handler:
+        def _do_without_validation(self, payload):
+            mid = json.loads(payload)["event"]["message"]["message_id"]
+            events.append(mid)
+            if mid == "slow":
+                entered.set()
+                assert release.wait(3)
+
+    def queued(mid):
+        events.append("wait " + mid)
+        notice.set()
+
+    client = _ack_client(Handler(), worker_threads=1, max_pending_messages=4)
+    client._queue_notice = queued
+    monkeypatch.setattr(long_connection, "_QUEUE_NOTICE_SECONDS", 0.08, raising=False)
+    client._write_message = AsyncMock()
+    first = asyncio.create_task(client._handle_data_frame(_received("slow", "a", "一项耗时工作")))
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        second = asyncio.create_task(client._handle_data_frame(_received("pending", "a", "另一次分析")))
+        assert await asyncio.to_thread(notice.wait, 1)
+        assert events == ["slow", "wait pending"]
+        release.set()
+        await asyncio.gather(first, second)
+        assert events == ["slow", "wait pending", "pending"]
+    finally:
+        release.set()
         client.shutdown()
