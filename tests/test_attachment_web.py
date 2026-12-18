@@ -1687,3 +1687,31 @@ def test_catalog_shortcuts_respect_other_parts_and_hidden_sources(app):
         result = app[3].answer(q, scope)
         assert result.status == "missing" and "灯条组件" not in result.text and "excel946" not in result.text
     assert "SIP-941" not in app[3].answer("731099SIP").text
+
+
+def test_review_ppt_numbered_chinese_evidence_preserves_safety(app):
+    from feishu_rag.report_document import QUALITY_SECTIONS
+    text = ("## 第8页\nD4.原因分析 | 总结\n1.样品生产日期为：2025.08.01，退回样品复测；\n"
+            "2.复测外观合格\n3.拆解确认排除外观NG/装配异物/油墨台阶/填充等风险；")
+    answer = {k: {"source": "4", "finding": "拆解不能代替验证", "action": "补充验证数据"} for k in QUALITY_SECTIONS}
+    with patch("feishu_rag.web.parse_attachment", return_value=ParsedAttachment(text)):
+        send(app, event("ppt-numbered", "file", filename="异常分析改善报告.pptx"))
+    with patch.object(app[1], "complete_json", return_value=answer) as model:
+        send(app, event("review-list", text="审核报告问题"))
+    assert model.call_count == 1
+    result = report_text(report_doc(app[2]))
+    assert "第8页" in result and "排除外观NG/装配异物" in result
+    assert "补充验证数据" in result
+
+
+@pytest.mark.parametrize("tail", [
+    "1.示例公司/abc", "1.样品生产日期为:8080/abc", "1.示例公司.中国",
+    "1.样品生产日期为：2025.08.01，https://example.com",
+    "1.测试安全口令：password=ThisMustStayBlocked", "1.示例公司/地址/文件",
+])
+def test_ppt_numbering_still_blocks_actual_addresses(app, tail):
+    text = "## 第8页\nD4.原因分析 | 总结\n" + tail + "\n2.复测待确认\n3.仍需核对"
+    with patch("feishu_rag.web.parse_attachment", return_value=ParsedAttachment(text)):
+        send(app, event("ppt", "file", filename="异常分析改善报告.pptx"))
+    send(app, event("review", text="审核报告问题"))
+    assert not app[1].calls and not app[2].files

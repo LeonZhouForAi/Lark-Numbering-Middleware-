@@ -164,6 +164,23 @@ def attachment_review_request(question, task):
     return ReportRequest(label + "报告审核", question, attachment=True, review=True)
 
 
+def normalize_ppt_lists(text):
+    """Disambiguate Chinese numbered observations within extracted 8D slides."""
+    pages = re.split(r"(?m)(?=^## 第\d+页\s*$)", text)
+    for i, page in enumerate(pages):
+        if not page.startswith("## 第") or not re.search(r"(?m)^D[1-8][.．]", page):
+            continue
+        numbers = re.findall(r"(?m)^[ \t]*(\d{1,2})[.．](?=[\u3400-\u9fff])", page)
+        if len(numbers) < 3 or numbers != [str(n) for n in range(1, len(numbers) + 1)]:
+            continue
+        # Keep the check narrow: numbered prose, dated statements and Chinese lists of test findings.
+        pages[i] = re.sub(
+            r"(?m)^([ \t]*\d{1,2})[.．](?=[\u3400-\u9fff]{4,}"
+            r"(?:[，；。]|[ \t]*$|[：:]\d{4}[.年-]\d{1,2}[.月-]\d{1,2}日?[，,；;。]|"
+            r"(?:NG|OK)(?:/[\u3400-\u9fff]{2,}){2,}[；。][ \t]*$))", r"\1、", page)
+    return "".join(pages)
+
+
 def plain(value: str) -> str:
     """Keep original wording, but no active mentions or illegal DOCX XML text."""
     return "".join(c for c in value if c in "\n\t" or unicodedata.category(c) not in {"Cc", "Cf", "Cs"}).translate(
@@ -383,6 +400,9 @@ def render_quality_report(request, evidence, materials, llm, is_unsafe):
             "action写可执行的补证或修改建议（60字内）。先核查全文与备注，区分已有但漏写、已写待验证和材料未提供。"
             "材料已明确标注待验证时不能批评它未区分假设和结论；没有记录不能断言未执行。"
             "核对批次、检验分母、发生与流出、围堵与永久措施，不能把抽检不良率推算为整批比例。"
+            "退回样品数、在库筛查数与客户库存要分开，不能用库存作退货率分母。"
+            "保留原试验条件或缩写，未确认前不补单位。区分现象复现、排除性检查和因果验证，关注证据能否支撑排除范围。"
+            "仅能审核提取的文本，图片细节待人工核对。"
             "不编造事实、规格、数据或根因。"
         )
         if materials and re.search(r"(?m)^## 第\d+页", records):

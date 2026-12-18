@@ -24,7 +24,7 @@ from .quality_lookup import (
 from .llm import DeepSeekError
 from .report_draft import REPORT_HELP, REPORT_NEEDS_FACTS, parse_report_request, references_attachment
 from .report_document import (
-    ReportEvidence, ReportIncomplete, ReportRequest, ReportSourceUnavailable, collect_report_evidence, parse_document_request,
+    ReportEvidence, ReportIncomplete, ReportRequest, ReportSourceUnavailable, collect_report_evidence, normalize_ppt_lists, parse_document_request,
     plain as report_plain, render_eight_d, render_model_eight_d, render_knowledge_report, render_quality_report,
 )
 from .store import IndexStore, quality_part_numbers
@@ -671,6 +671,9 @@ class RagService:
             report_plain(item["text"]) + ("\n转换提示：" + "；".join(item["warnings"]) if item["warnings"] else "")
             for item in task["materials"]
         ) if request.attachment and task else ()
+        if request.review and materials:
+            materials = tuple(normalize_ppt_lists(text) if item.get("filename", "").lower().endswith(".pptx") else text
+                              for text, item in zip(materials, task["materials"]))
         if request.quality_format and not request.eight_d and not records and not materials:
             return RagAnswer("请提供已知异常现象或调查记录，其他缺项会标在初稿相应段落。", [], "ambiguous")
         if request.eight_d and not records and not materials:
