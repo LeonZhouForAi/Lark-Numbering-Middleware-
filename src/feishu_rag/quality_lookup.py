@@ -215,17 +215,17 @@ def quality_lookup(question, previous=()):
     if (part or (old_part and old_kind == "model")) and re.fullmatch(
         r"(?:LCM段?)?电测(?:作业指导书|流程|作业步骤)?", tail
     ):
-        return part or old_part, "model_sip", "电测"
+        return part or old_part, "model_sip", "电测作业" if "作业" in tail or "流程" in tail else "电测"
     if ("联宝" in q or re.search(r"(?<![A-Z0-9])LB(?![A-Z0-9])", question, re.I)) and "SIP" in q and not part:
         return "", "lb_sip", ""
     if part and "SIP" in tail:
         detail = next((value for term, value in _SIP_DETAILS.items() if term in tail and term != "电测"), "")
         return part, "model_sip", ("电测" if "电测" in tail else "") + (f"/{detail}" if detail else "")
-    if not part and old_kind in {"model_sip", "lb_sip"} and q in _SIP_DETAILS:
+    if not part and old_kind in {"model_sip", "lb_sip", "general_sip"} and q in _SIP_DETAILS:
         label = _SIP_DETAILS[q]
         pieces = [p for p in old_detail.split("/") if p and p != label] + [label]
         # Keep the last four known topic labels, not the raw conversation.
-        return old_part, old_kind, "/".join(pieces[-4:])
+        return old_part, ("model_sip" if old_kind == "general_sip" and old_part else old_kind), "/".join(pieces[-4:])
 
     part_for_detail = part or old_part
     if part_for_detail and tail in _DRAWING_DETAILS and (part or old_kind in {"drawing", "precision"}):
@@ -375,6 +375,35 @@ def document_version(title, markdown, indexed=""):
         return versions.pop()
     basis = re.search(r"基于《[^《》\n]*?(V\d+(?:\.\d+)+)[^《》\n]*\.pptx》", header, re.I)
     return f"本文件未标明（原课件 {basis[1]}）" if basis else "待确认"
+
+
+# Applicability confirmed on 2026-12-18 for these revisions and engineering headers only.
+# Do not infer a model release from a similar title or a later revision.
+_SIP_APPLICABILITY = {
+    "HBW-PZ-LCM-SIP-142": ("140025D", "A0", "外观检验"),
+    "HBW-PZ-LCM-SIP-143": ("140025D", "A0", "电测"),
+}
+
+
+def confirmed_sip_model(row):
+    title = row["title"]
+    code = title.split(maxsplit=1)[0] if title.strip() else ""
+    if code not in _SIP_APPLICABILITY or row["document_code"] != code:
+        return ""
+    model, revision, topic = _SIP_APPLICABILITY[code]
+    header = unicodedata.normalize("NFKC", (row["markdown"] or "")[:1600])
+    if (topic not in title or document_version(title, header) != revision
+            or row["document_version"] not in ("", None, revision)):
+        return ""
+    projects = re.findall(r"工程名\s*:\s*([^|\n]+?)\s+文件编号\s*:\s*([^\s|]+)", header)
+    models = re.findall(r"(?m)^\|\s*产品型号\s*\|\s*(?:NaN\s*\|\s*)?([^|\n]+)", header)
+    if len(projects) != 1 or len(models) != 1:
+        return ""
+    project, number = projects[0]
+    if (number != code or re.sub(r"\s+", "", project) != f"{model}LCM段{topic}SIP"
+            or not re.fullmatch(r"LB\(联宝\)通用(?:型号)?标准", models[0].strip())):
+        return ""
+    return model
 
 
 def failure_mode_topics(markdown):

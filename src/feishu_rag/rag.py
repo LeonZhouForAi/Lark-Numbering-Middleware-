@@ -18,7 +18,7 @@ from .fulltext import (
 )
 from .models import RetrievalScope, SearchResult
 from .quality_lookup import (
-    control_preview, control_values, document_version, failure_mode_topics, five_why_summary, incoming_lookup,
+    confirmed_sip_model, control_preview, control_values, document_version, failure_mode_topics, five_why_summary, incoming_lookup,
     incoming_materials, inspection_limits, inspection_overview, instruction_sections, prism_summary, screw_criteria,
     material_pages, quality_lookup, sampling_context,
 )
@@ -885,7 +885,7 @@ class RagService:
         return f"{stem}｜版本：{version}"
 
     def _sip_references(self, part, scope, *, general=False):
-        references = []
+        applicable, references = [], []
         for name in self.store.part_catalog("", "SIP", scope):
             if self._unsafe_report_text(name) or not re.search(r"(?<![A-Z])SIP(?![A-Z])", name, re.I):
                 continue
@@ -900,8 +900,17 @@ class RagService:
                 project = re.search(r"工程名[：:]\s*([^|\n]{1,90}?)(?:\s+文件编号|[|\n]|$)", header)
                 if not project or not part or part not in quality_part_numbers(project[1]):
                     continue
-            references.append(self._catalog_label(name, scope))
-        return references
+            if part and confirmed_sip_model(row) == f"{part}D":
+                applicable.append(name)
+            else:
+                references.append(self._catalog_label(name, scope))
+        return applicable, references
+
+    def _applicable_sips(self, part, names, scope):
+        lines = [f"已确认适用于 {part}D 的通用 SIP（客户专用要求优先）"]
+        lines.extend(self._catalog_label(t, scope) for t in names)
+        lines.append("发送短编号可查对应原文，判定条件以适用文件为准。")
+        return "\n".join(lines)
 
     def answer_quality_lookup(self, state, scope: RetrievalScope | None = None) -> RagAnswer:
         part, kind, detail = state
@@ -1005,7 +1014,9 @@ class RagService:
         if kind in {"sip", "general_sip", "pfmea"}:
             topic = "PFMEA" if kind == "pfmea" else "SIP"
             if kind == "general_sip":
-                found = self._sip_references("", scope, general=True)
+                applicable, found = self._sip_references(part, scope, general=True)
+                if applicable:
+                    return text_if_current(self._applicable_sips(part, applicable, scope))
                 label = "通用 SIP 参考目录"
             else:
                 pattern = re.compile(r"(?<![A-Z])" + topic + r"(?![A-Z])", re.I)
@@ -1065,8 +1076,20 @@ class RagService:
         if kind == "model_sip":
             found = titles("SIP")
             label = f"{part} SIP" + (f" · {detail}" if detail else "")
-            if detail.split("/")[-1] == "电测":
-                standards = [title for title in found if "电测" in title]
+            topic = detail.split("/")[-1]
+            applicable, refs = self._sip_references(part, scope)
+            if applicable and topic != "电测作业":
+                if topic in {"外观", "电测"}:
+                    applicable = [t for t in applicable if topic in t]
+                    if len(applicable) == 1 and not any(topic in t for t in found):
+                        if revision != self.store.knowledge_revision():
+                            return RagAnswer(UPDATING_ANSWER, [], "insufficient")
+                        return self._answer_fulltext(FulltextRequest(applicable[0]), scope, show_version=True)
+                if applicable:
+                    direct = (list_titles(label, found) + "\n\n") if found else ""
+                    return text_if_current(direct + self._applicable_sips(part, applicable, scope))
+            if topic in {"电测", "电测作业"}:
+                standards = [title for title in found if "电测" in title and topic == "电测"]
                 if len(standards) == 1:
                     return self._answer_fulltext(FulltextRequest(standards[0]), scope, show_version=True)
                 if standards:
@@ -1089,7 +1112,6 @@ class RagService:
             if found:
                 return text_if_current(list_titles(label, found) + "\n判定值以适用项目原文为准。")
             note = "同料号电测作业指导书是操作依据，不能代替 SIP 的验收标准。" if titles("电测") else ""
-            refs = self._sip_references(part, scope)
             if refs:
                 note += "\n以下文件工程名含该料号，仅作关联参考，不能据此认定为专用标准：\n" + "\n".join(refs[:8]) + "\n"
             return text_if_current(f"{label}：未核实该型号适用的受控 SIP，不能给出判定值。{note}通用标准须经适用性确认。可发送短编号查阅。", "missing")
@@ -1157,10 +1179,12 @@ class RagService:
             if revision != self.store.knowledge_revision():
                 continue
             bom = self._bom_links(part, scope) if part and not topic else ""
+            applicable, refs = self._sip_references(part, scope) if part and not topic else ([], [])
+            sip = self._applicable_sips(part, applicable, scope) if applicable else ""
             if revision != self.store.knowledge_revision():
                 continue
-            if bom and not titles:
-                return RagAnswer(bom, [], knowledge_revision=revision)
+            if not titles and (bom or sip):
+                return RagAnswer("\n\n".join(filter(None, (bom, sip))), [], knowledge_revision=revision)
             if not titles and not part and topic == "控制计划":
                 return RagAnswer("未找到可访问的现行控制计划，请提供型号或文件编号。", [], "missing")
             if not titles:
@@ -1179,11 +1203,13 @@ class RagService:
                     link = self._original_links(rows, kind)
                     if link:
                         lines.extend(["", link])
-                refs = self._sip_references(part, scope)
+                if sip:
+                    lines.extend(["", sip])
                 if refs:
                     lines.extend(["", "工程名关联的 SIP（非专用判定依据，通用资料适用性待核实）", *refs[:8]])
                 missing = [name for name, pattern in (("BOM", "BOM|材料用量清单|物料清单"), ("图纸", "图纸"), ("专用 SIP", "SIP"))
-                           if not any(re.search(pattern, t, re.I) for t in titles + originals)]
+                           if not (name == "专用 SIP" and sip)
+                           and not any(re.search(pattern, t, re.I) for t in titles + originals)]
                 if missing:
                     lines.extend(["", "未在该型号的现行标题中找到：" + "、".join(missing) + "。请由文控核对。"])
             if revision != self.store.knowledge_revision():
@@ -1289,6 +1315,8 @@ class RagService:
                         if show_version:
                             version = document_version(row["title"], row["markdown"], row["document_version"])
                             notice = f"依据：{row['title']}｜版本：{version or '待确认'}\n\n" + notice
+                        if model := confirmed_sip_model(row):
+                            notice = f"通用 SIP 已确认适用于 {model}，客户专用要求优先。\n" + notice
                         if "控制计划" in row["title"] and request.chapter is None and len(markdown.encode("utf-8")) > DIRECT_TEXT_MAX_BYTES:
                             preview = control_preview(markdown)
                             if preview and len(preview) <= 400 and "<" not in preview and not self._unsafe_report_text(preview):

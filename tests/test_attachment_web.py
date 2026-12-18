@@ -1907,3 +1907,75 @@ def test_bom_preserves_current_duplicates_but_does_not_link_superseded_originals
         send(app, event(f"bom-links-{i}", text=query))
         assert "wiki/a" in app[2].replies[-1][1]
     assert not app[1].calls
+
+
+def _sip_fixture(store, number="142", *, project="140025D", version="A0", file_code=None,
+                 model="LB（联宝）通用型号标准", space="quality", node=None, indexed="", suffix=""):
+    kind = "外观检验" if number == "142" else "电测"
+    code = f"HBW-PZ-LCM-SIP-{number}"
+    title = f"{code} LB LCM段{kind} SIP(1).md"
+    md = (f"| 工程名：{project} LCM段{kind}SIP\u00a0\u00a0 文件编号： {file_code or code} 保密等级：一般 |\n"
+          f"| 产品型号 | NaN | {model} | 适用工段 | LCM段 | 版本 | NaN | {version} |\n"
+          f"合成{kind}检验项目{suffix}")
+    sid = node or number
+    store.apply_document_snapshot([PreparedDocument(
+        sid, title, sid, sid, (Chunk(sid, sid, title, md),), space, document_code=code,
+        document_version=indexed, markdown=md)])
+
+
+@pytest.mark.parametrize("q", ["140025SIP", "HJR140025D-SIP", "SIP140025", "140025D 的 SIP 清单", "140025"])
+def test_confirmed_general_sip_is_visible_on_model_and_catalog(app, q):
+    _sip_fixture(app[0])
+    _sip_fixture(app[0], "143")
+    answer = app[3].answer(q)
+    assert answer.status == "answerable"
+    assert all(k in answer.text for k in ("已确认适用于 140025D", "通用", "SIP-142", "SIP-143", "外观", "电测", "客户专用要求优先"))
+    assert answer.text.count("A0") == 2 and "适用性待核实" not in answer.text
+    assert "未核实" not in answer.text and "缺少" not in answer.text
+    assert not app[1].calls
+
+
+def test_confirmed_sip_chain_keeps_model_applicability_and_short_code(app):
+    _sip_fixture(app[0])
+    _sip_fixture(app[0], "143")
+    _add_bom_original(app[0], "BOM多阶材料用量清单140025D.xlsx")
+    for i, q in enumerate(["140025", "140025SIP", "通用", "SIP", "电测", "外观", "BOM", "SIP-143"]):
+        send(app, event(f"verified-{i}", text=q))
+        answer = app[2].replies[-1][1]
+        if q == "BOM":
+            assert "wiki/sheetBom" in answer
+            continue
+        assert "已确认适用于 140025D" in answer and "客户专用要求优先" in answer
+        if q in {"电测", "SIP-143"}:
+            assert "合成电测" in answer and "SIP-142" not in answer
+        elif q == "外观":
+            assert "合成外观" in answer and "SIP-143" not in answer
+        else:
+            assert "SIP-142" in answer and "SIP-143" in answer
+    assert not app[1].calls
+
+
+@pytest.mark.parametrize("wrong", [
+    dict(project="140025A"), dict(project="140025D / 990000D"), dict(project="140026D"),
+    dict(version="A1"), dict(version="未注明", indexed="A0"), dict(indexed="B1"),
+    dict(file_code="HBW-PZ-LCM-SIP-1420"), dict(number="942"), dict(model="其他客户通用标准"),
+])
+def test_sip_confirmation_never_transfers_to_unconfirmed_document(app, wrong):
+    _sip_fixture(app[0], **wrong)
+    for q in ["140025SIP", "140026SIP", "通用SIP", "SIP-142"]:
+        assert "已确认适用" not in app[3].answer(q).text
+    assert not app[1].calls
+
+
+def test_sip_confirmation_respects_scope_conflicting_copies_and_sop_intent(app):
+    _sip_fixture(app[0])
+    _sip_fixture(app[0], "143", space="private")
+    hidden = RetrievalScope(frozenset({"quality"}))
+    text = app[3].answer("140025SIP", hidden).text
+    assert "已确认适用" in text and "SIP-142" in text and "143" not in text
+    assert "已确认适用" not in app[3].answer("140025电测SIP", hidden).text
+    assert "已确认适用" not in app[3].answer("140025D电测作业指导书").text
+    assert "已确认适用" not in app[3].answer("140025SIP", RetrievalScope(frozenset())).text
+    _sip_fixture(app[0], node="duplicate", suffix="正文不同")
+    assert "已确认适用" not in app[3].answer("140025SIP", hidden).text
+    assert "SIP-142" not in app[3].answer("140025SIP").text
