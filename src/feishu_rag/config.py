@@ -50,6 +50,7 @@ class Settings:
     rag_max_pending_messages: int = 32
     rag_max_chars: int = 900
     rag_enable_ocr: bool = True
+    rag_web_search_enabled: bool = False
     rag_semantic_chunking: bool = True
     deepseek_chunk_model: str = "deepseek-v4-flash"
     deepseek_chunk_batch_chars: int = 12000
@@ -220,6 +221,7 @@ class Settings:
             rag_worker_threads=worker_threads,
             rag_max_pending_messages=max_pending_messages,
             rag_max_chars=max_chars,
+            rag_web_search_enabled=_as_bool(env.get("RAG_WEB_SEARCH_ENABLED", "false"), "RAG_WEB_SEARCH_ENABLED"),
             rag_enable_ocr=_as_bool(env.get("RAG_ENABLE_OCR", "true"), "RAG_ENABLE_OCR"),
             rag_semantic_chunking=_as_bool(
                 env.get("RAG_SEMANTIC_CHUNKING", "true"), "RAG_SEMANTIC_CHUNKING"

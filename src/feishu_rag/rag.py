@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from .document_metadata import bom_model
+from .network_answer import public_query
 from .faq import FaqService
 from .exact_query import ExactQueryService
 from .fulltext import (
@@ -225,6 +226,7 @@ class RagService:
         faq_service: FaqService | None = None,
         exact_query_service: ExactQueryService | None = None,
         qa_llm=None,
+        web_search=None,
     ):
         if question_max_chars < 1:
             raise ValueError("question_max_chars 必须大于 0")
@@ -235,6 +237,7 @@ class RagService:
             raise ValueError("rate limits must be non-negative integers")
         self.store = store
         self.llm = llm
+        self.web_search = web_search
         self.qa_llm = llm if qa_llm is None else qa_llm
         self.top_k = top_k
         self.min_relevance = min_relevance
@@ -394,6 +397,27 @@ class RagService:
             return UNSAFE_ANSWER
         return answer or INSUFFICIENT_ANSWER
 
+    def _web_fallback(self, question, local, scope, revision):
+        # Only missing evidence reaches here. Do not retry rejected, unsafe or ambiguous answers.
+        if not self.web_search or scope is not None or revision is None:
+            return local
+        query = public_query(question)
+        if not query:
+            return local
+        try:
+            answer = self.web_search.answer(query, self.qa_llm, self._unsafe_report_text)
+        except Exception as exc:
+            logger.warning("web_lookup_failed error_type=%s", type(exc).__name__)
+            return replace(local, text=local.text + "\n联网查询暂时不可用，未取得可核实的网络依据。")
+        if self.store.knowledge_revision() != revision:
+            return RagAnswer(UPDATING_ANSWER, [], "insufficient")
+        if not answer:
+            return replace(local, text=local.text + "\n联网检索也未找到足够可靠的公开依据。")
+        if query != question.strip():
+            answer = ("【公司依据】未查到可确认的内部依据，具体要求请核对受控文件。\n\n"
+                      + answer + "\n\n检索主题为“" + query + "”，不作为公司判定标准。")
+        return RagAnswer(answer, [], knowledge_revision=revision)
+
     def answer(self, question: str, scope: RetrievalScope | None = None) -> RagAnswer:
         question = question.strip()
         if not question:
@@ -496,11 +520,12 @@ class RagService:
                     scope,
                     snapshot_revision,
                 )
-                return RagAnswer(
+                missing = RagAnswer(
                     ("【待确认】" if quality_qa else "") + "知识库中暂无依据，请换一种问法或联系文控管理员。",
                     [],
                     "missing",
                 )
+                return self._web_fallback(question, missing, scope, snapshot_revision)
 
             observation = None
             match = None
@@ -561,7 +586,14 @@ class RagService:
                 "answerable 时填写 answer;ambiguous 时仅填写 clarifying_question;"
                 "insufficient 时 answer 和 clarifying_question 均为空字符串。"
             )
-            user_prompt = f"问题：{question}\n\n资料 JSON：{context}"
+            model_question = question
+            # Page metadata stays local. Only remove a trailing citation instruction, never a sub-question.
+            if quality_qa and "页码" in question and all(item.chunk.page for item in results):
+                content_question = re.sub(r"(?:请|并)?(?:注明|标明|标注)(?:对应)?页码[。.!！]?$", "", question).strip()
+                if content_question and content_question != question:
+                    model_question = content_question
+                    system_prompt += "程序会自动附上依据及页码。请只按正文作答，勿自行声明是否有页码。"
+            user_prompt = f"问题：{model_question}\n\n资料 JSON：{context}"
             if faq_active and observation is not None:
                 try:
                     self.faq_service.record_rag_answer(observation)
@@ -614,7 +646,8 @@ class RagService:
                         self.faq_service.record_rejected_answer(observation)
                     except Exception:
                         pass
-                return RagAnswer(("【待确认】" if quality_qa else "") + INSUFFICIENT_ANSWER, citations, "insufficient")
+                insufficient = RagAnswer(("【待确认】" if quality_qa else "") + INSUFFICIENT_ANSWER, citations, "insufficient")
+                return self._web_fallback(question, insufficient, scope, snapshot_revision)
             cleaned = self._clean_answer(decision.answer)
             if cleaned in {INSUFFICIENT_ANSWER, UNSAFE_ANSWER}:
                 if faq_active and observation is not None:
@@ -622,6 +655,9 @@ class RagService:
                         self.faq_service.record_rejected_answer(observation)
                     except Exception:
                         pass
+                if cleaned == INSUFFICIENT_ANSWER:
+                    local = RagAnswer(cleaned, citations, "insufficient")
+                    return self._web_fallback(question, local, scope, snapshot_revision)
             elif faq_active and observation is not None and FaqService.contains_personal_identifier(cleaned):
                 try:
                     self.faq_service.record_rejected_answer(observation)

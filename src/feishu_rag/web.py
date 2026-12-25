@@ -12,6 +12,7 @@ import time
 from dataclasses import replace
 from typing import Any
 
+from .network_answer import WebSearch
 from .attachment_parse import parse_attachment, validate_filename
 from .attachment_tasks import ATTACHMENT_CONTROLS, AttachmentAnalysis, AttachmentAnswer, AttachmentWorkspace, wants_attachment
 from .config import ConfigError, Settings
@@ -633,6 +634,7 @@ def create_app(
                 store,
                 llm,
                 qa_llm=qa_client(settings, store, retry_policy),
+                web_search=WebSearch.from_settings(settings),
                 top_k=settings.rag_top_k,
                 min_relevance=settings.rag_min_relevance,
                 question_max_chars=settings.rag_question_max_chars,

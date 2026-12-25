@@ -30,6 +30,7 @@ from lark_oapi.ws.enum import MessageType
 from lark_oapi.ws.model import Response
 from lark_oapi.ws.pb.pbbp2_pb2 import Frame
 
+from .network_answer import WebSearch
 from .attachment_tasks import ATTACHMENT_CONTROLS
 from .config import Settings
 from .faq import FaqService
@@ -280,6 +281,7 @@ def _create_message_resources(
                 usage_sink=store,
             ),
             qa_llm=qa_client(settings, store, retry_policy),
+            web_search=WebSearch.from_settings(settings),
             top_k=settings.rag_top_k,
             min_relevance=settings.rag_min_relevance,
             question_max_chars=settings.rag_question_max_chars,
