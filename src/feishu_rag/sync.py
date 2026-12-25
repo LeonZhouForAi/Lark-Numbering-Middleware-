@@ -146,6 +146,47 @@ def _hybrid_chunks(
     return semantic_chunks(units, source_id, title, semantic_planner, max_chars)
 
 
+def _policy_document(client, store, space_id, node, max_chars, enable_ocr):
+    """Read only tenant-visible policies. Recheck access even for cached bytes."""
+    kind, token = node["obj_type"], node["obj_token"]
+    title = node["title"]
+    suffix = Path(title).suffix.lower()
+    if kind != "docx" and (kind != "file" or suffix not in FEISHU_ATTACHMENT_SUFFIXES):
+        return None
+    if not client.tenant_readable(token, kind):
+        return None
+    source_id = f"feishu:{space_id}:{node['node_token']}"
+    if kind == "file":
+        raw = client.download_file(token)
+    else:
+        raw = _extract_sync_text(client.get_document_raw_content(token)).encode("utf-8")
+    checksum = hashlib.sha256(raw).hexdigest()
+    cached = store.connection.execute(
+        "SELECT checksum,title,parser_version FROM documents WHERE source_id=?", (source_id,)
+    ).fetchone()
+    # Retain the whole existing row (including reviewed OCR, version, pages and search aliases).
+    if cached and tuple(cached) in ((checksum, title, "pdf-verified-v1"), (checksum, title, "policy-v1")):
+        return source_id
+    if kind == "file":
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ("policy" + suffix)
+            path.write_bytes(raw)
+            sections = extract_sections(path, enable_ocr=enable_ocr)
+    else:
+        sections = [Section(text=raw.decode("utf-8"))]
+    sections = [s for s in sections if s.text.strip()]
+    if not sections:
+        return None
+    chunks = _local_chunks(sections, source_id, title, max_chars)
+    if not chunks:
+        return None
+    body = "\n\n".join((f"## 第 {s.page} 页\n" if s.page else "") + s.text for s in sections)
+    return PreparedDocument(
+        source_id, title, f"wiki/{space_id}/{node['node_token']}", checksum, tuple(chunks),
+        space_id, parser_version="policy-v1", markdown=f"# {title}\n\n{body}",
+    )
+
+
 def sync_wiki_space(
     space_id: str,
     client: FeishuClient,
@@ -157,6 +198,8 @@ def sync_wiki_space(
     enable_ocr: bool = True,
     preheat_enabled: bool = True,
     preheat_max_retries: int = 1,
+    tenant_policies: bool = False,
+    policy_since: int = 0,
 ) -> SyncResult:
     nodes_seen = skipped = 0
     prepared_updates: list[PreparedDocument] = []
@@ -202,6 +245,31 @@ def sync_wiki_space(
                 nodes_seen += 1
                 if has_child:
                     pending_parents.append(node_token)
+                if tenant_policies:
+                    # Traverse older folders too, but never backfill their historical files by default.
+                    if policy_since:
+                        created = str(node.get("node_create_time", ""))
+                        if not created.isdecimal() or int(created) < policy_since:
+                            skipped += 1
+                            continue
+                    try:
+                        policy = _policy_document(
+                            client, store, space_id,
+                            dict(node, obj_type=object_type, obj_token=object_token, title=title),
+                            max_chars, enable_ocr,
+                        )
+                    except Exception as exc:
+                        # Never keep stale content after access is lost or a replacement is unreadable.
+                        logger.warning("policy_unavailable error_type=%s", type(exc).__name__)
+                        policy = None
+                    if isinstance(policy, PreparedDocument):
+                        prepared_updates.append(policy)
+                        retained_source_ids.add(policy.source_id)
+                    else:
+                        if isinstance(policy, str):
+                            retained_source_ids.add(policy)
+                        skipped += 1
+                    continue
                 if object_type == "file":
                     suffix = Path(title).suffix.lower()
                     if suffix == ".dwg" or (suffix in {".xlsx", ".xls"} and
@@ -330,7 +398,7 @@ def sync_wiki_space(
         prune_prefix=f"feishu:{space_id}:",
         retained=retained_source_ids,
     )
-    if preheat_enabled and (indexed or deleted):
+    if preheat_enabled and not tenant_policies and (indexed or deleted):
         try:
             store.enqueue_preheat_job(
                 space_id,
@@ -348,9 +416,13 @@ def sync_wiki_space(
 def main() -> None:
     parser = argparse.ArgumentParser(description="同步飞书知识库 DOCX 节点")
     parser.add_argument("--space-id", default="")
+    parser.add_argument("--policy-since", type=int, default=0, help="制度节点创建时间下限（Unix 秒，含）")
+    parser.add_argument("--tenant-policies", action="store_true", help="只同步企业内部可读的制度，保留已核对文本")
     parser.add_argument("--db", type=Path, default=Path("./data/rag.sqlite3"))
     parser.add_argument("--max-chars", type=int, default=900)
     args = parser.parse_args()
+    if args.policy_since < 0 or (args.policy_since and not args.tenant_policies):
+        parser.error("--policy-since 仅供制度同步使用，须为非负整数")
     settings = Settings.from_env()
     configure_logging(settings.log_level)
     space_id = args.space_id or settings.feishu_space_id
@@ -367,7 +439,7 @@ def main() -> None:
         retry_policy=retry_policy,
     )
     semantic_planner = None
-    if settings.rag_semantic_chunking:
+    if settings.rag_semantic_chunking and not args.tenant_policies:
         semantic_planner = DeepSeekPlanner(
             DeepSeekClient(
                 settings.deepseek_api_key,
@@ -384,6 +456,8 @@ def main() -> None:
             client,
             store,
             max_chars=args.max_chars,
+            tenant_policies=args.tenant_policies,
+            policy_since=args.policy_since,
             enable_ocr=settings.rag_enable_ocr,
             semantic_planner=semantic_planner,
             chunk_strategy_version=settings.rag_chunk_strategy_version,

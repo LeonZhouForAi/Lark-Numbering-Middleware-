@@ -319,6 +319,15 @@ class FeishuClient:
             token=token, retryable=False,
         )
 
+    def tenant_readable(self, object_token: str, kind: str) -> bool:
+        """The shared index must not expose a collaborator-only document."""
+        info = self._raw_request(
+            "GET", f"/open-apis/drive/v2/permissions/{object_token}/public",
+            query={"type": kind}, token=self.tenant_access_token(),
+        )
+        access = info["data"]["permission_public"].get("link_share_entity")
+        return access in {"tenant_readable", "tenant_editable"}
+
     def list_wiki_nodes(
         self,
         space_id: str,

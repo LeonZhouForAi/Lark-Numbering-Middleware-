@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Feishu regulations every 15 minutes
+
+[Timer]
+OnBootSec=7min
+OnUnitInactiveSec=15min
+AccuracySec=30s
+Unit=feishu-rag-policies.service
+
+[Install]
+WantedBy=timers.target

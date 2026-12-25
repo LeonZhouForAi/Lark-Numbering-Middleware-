@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh tenant-readable Feishu regulations
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/data-assistant/feishu-rag
+# Start at the first approved finance upload. Do not backfill older policies.
+ExecStart=/usr/bin/docker compose exec -T rag python -m feishu_rag.sync --tenant-policies --policy-since 1798168951 --space-id 7468583776710066179 --db /app/data/rag.sqlite3
+TimeoutStartSec=20min
