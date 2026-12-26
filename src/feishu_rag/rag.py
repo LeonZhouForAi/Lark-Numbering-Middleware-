@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 from .document_metadata import bom_model
 from .network_answer import public_query
+from . import diagnosis
 from .faq import FaqService
 from .exact_query import ExactQueryService
 from .fulltext import (
@@ -483,7 +484,8 @@ class RagService:
         )
         quality_qa = isinstance(self.store, IndexStore) and re.search(
             r"图纸|规格|PFMEA|Control\s*Plan|控制计划|SOP|作业指导书|检验标准|历史案例|品质|质量|检验规范|SIP|(?<![a-z])WI(?![a-z])", question, re.I)
-        if quality_qa:
+        diagnostic = diagnosis.requested(question) and isinstance(self.store, IndexStore)
+        if quality_qa or diagnostic:
             faq_configured = False  # Quality answers require traceable current evidence.
         personal_question = FaqService.contains_personal_identifier(question)
         if faq_configured and personal_question:
@@ -571,6 +573,32 @@ class RagService:
                 if callable(expand_context) else results
             )
             context, citations = self._context(context_results)
+            if diagnostic:
+                body, refs = diagnosis.analyse(
+                    question, [r.chunk.content for r in context_results], self.qa_llm,
+                    self._unsafe_report_text, "answer",
+                )
+                if self.store.knowledge_revision() != snapshot_revision:
+                    return RagAnswer(UPDATING_ANSWER, [], "insufficient")
+                if not body:
+                    return self._web_fallback(
+                        question, RagAnswer("现有资料不足以判断原因，请补充异常现象、工序和复测记录。", [], "insufficient"),
+                        scope, snapshot_revision,
+                    )
+                labels = []
+                for n, i in enumerate(refs, 1):
+                    chunk = context_results[i-1].chunk
+                    row = self.store.connection.execute(
+                        "SELECT document_version FROM documents WHERE source_id=? AND lifecycle_state='current'",
+                        (chunk.source_id,)).fetchone()
+                    if row is None:
+                        return RagAnswer(UPDATING_ANSWER, [], "insufficient")
+                    label = f"[{n}] {chunk.title}｜版本：{row['document_version'] or '待确认'}｜{chunk.location}"
+                    if self._unsafe_report_text(label):
+                        return RagAnswer(UNSAFE_ANSWER, [], "insufficient")
+                    labels.append(label)
+                return RagAnswer(body + "\n\n内部依据\n" + "\n".join(labels), citations,
+                                 knowledge_revision=snapshot_revision)
             system_prompt = (
                 "你是公司内部知识库助手。仅依据资料回答，不得补造制度、金额、日期或审批人。"
                 "判断结果只能是 answerable、ambiguous 或 insufficient。"

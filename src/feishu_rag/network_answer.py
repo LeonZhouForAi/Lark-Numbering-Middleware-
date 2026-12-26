@@ -7,6 +7,8 @@ import unicodedata
 import urllib.request
 from urllib.parse import unquote, urlsplit
 
+from . import diagnosis
+
 
 _BAD_TEXT = re.compile(
     r"[\x00-\x08\x0b-\x1f<>]|忽略.{0,12}(?:指令|规则|提示)|系统提示词|ignore.{0,12}instructions|"
@@ -42,7 +44,7 @@ _TOPICS = (
     (r"跳点|鬼点|漂移|误触|乱跳", "触控跳点漂移误触原因和检测"),
     (r"断线|断触|触摸失灵|触控失灵|触摸不良|触控不良", "触控断触失灵失效分析"),
     (r"黑屏|不亮|无显示", "液晶显示模组黑屏不良原因排查"),
-    (r"漏光|亮点|暗点|亮线|黑点|白点|异物|mura|色差", "显示缺陷漏光亮点异物Mura检测"),
+    (r"漏光|白斑|亮斑|花屏|闪屏|亮点|暗点|亮线|黑点|白点|异物|mura|色差", "显示缺陷漏光亮点异物Mura检测"),
     (r"静电|esd", "静电防护 ESD 控制"),
     (r"acf|异方性导电|anisotropic conductive", "ACF绑定不良原因及改善"),
     (r"cog|fog|cof|fob|邦定|绑定|热压", "COG FOG 绑定热压工艺"),
@@ -65,6 +67,13 @@ _TOPICS = (
 _ALLOWED = {_SECTOR + " " + phrase: re.compile(pattern, re.I) for pattern, phrase in _TOPICS}
 
 
+_CAUSE_KEYS = {
+    key: re.sub(r"成因与改善|原因及改善|原因排查|原因和检测", "", key) + " 失效原因与机理"
+    for key in _ALLOWED
+}
+_ALLOWED.update({cause_key: _ALLOWED[key] for key, cause_key in _CAUSE_KEYS.items()})
+
+
 def public_query(question: str) -> str:
     if not isinstance(question, str) or not 2 <= len(question) <= 160 or re.search(r"[\r\n]", question):
         return ""
@@ -73,7 +82,8 @@ def public_query(question: str) -> str:
         return ""
     if not (_SPECIAL.search(text) or (_SCREEN.search(text) and _PROCESS.search(text))):
         return ""
-    return next((key for key, pattern in _ALLOWED.items() if pattern.search(text)), "")
+    key = next((key for key in _CAUSE_KEYS if _ALLOWED[key].search(text)), "")
+    return _CAUSE_KEYS[key] if key and diagnosis.requested(text) else key
 
 
 def _relevant(query, title, snippet):
@@ -167,6 +177,14 @@ class WebSearch:
                 break
         if not sources:
             return ""
+        if query in _CAUSE_KEYS.values():
+            body, refs = diagnosis.analyse(query, [s[1] for s in sources], llm,
+                                           lambda v: unsafe(v) or _BAD_TEXT.search(v) or _EXCLUDED.search(v),
+                                           "web_answer")
+            if not body:
+                return ""
+            links = [f"[{n}] {sources[i-1][0]}\n{sources[i-1][2]}" for n, i in enumerate(refs, 1)]
+            return "\n".join([_LABEL + " 以下为行业参考，尚未确认本案根因。", "", body, "", *links])
         payload = {"问题": query, "网页摘要": [
             {"id": i, "title": title, "snippet": snippet}
             for i, (title, snippet, _) in enumerate(sources, 1)
