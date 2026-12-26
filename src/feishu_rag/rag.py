@@ -403,7 +403,7 @@ class RagService:
             return local
         query = public_query(question)
         if not query:
-            return local
+            return replace(local, text=local.text + "\n仅限触控屏幕模组生产相关问题联网检索，本次未联网。")
         try:
             answer = self.web_search.answer(query, self.qa_llm, self._unsafe_report_text)
         except Exception as exc:
@@ -412,7 +412,7 @@ class RagService:
         if self.store.knowledge_revision() != revision:
             return RagAnswer(UPDATING_ANSWER, [], "insufficient")
         if not answer:
-            return replace(local, text=local.text + "\n联网检索也未找到足够可靠的公开依据。")
+            return replace(local, text=local.text + "\n联网未找到能核实的触控屏幕模组生产行业资料。")
         if query != question.strip():
             answer = ("【公司依据】未查到可确认的内部依据，具体要求请核对受控文件。\n\n"
                       + answer + "\n\n检索主题为“" + query + "”，不作为公司判定标准。")

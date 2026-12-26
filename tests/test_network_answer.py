@@ -10,8 +10,8 @@ from feishu_rag.store import IndexStore, PreparedDocument
 from feishu_rag.models import Chunk, RetrievalScope
 
 
-Q = "什么是帕累托图？"
-ITEM = {"title": "帕累托图", "link": "https://example.org/pareto", "snippet": "帕累托图按频数降序排列各类问题，并显示累计占比。"}
+Q = "触控屏模组生产中如何使用帕累托图？"
+ITEM = {"title": "触控屏模组生产帕累托图", "link": "https://example.org/pareto", "snippet": "帕累托图按频数降序排列各类问题，并显示累计占比。"}
 RESPONSE = {"points": [{"id": 1, "quote": "按频数降序排列各类问题", "text": "帕累托图将问题按频数降序排列。"}]}
 
 
@@ -29,7 +29,7 @@ def test_no_private_terms_or_actions(q):
 
 @pytest.mark.parametrize("q", [Q, "如何制作甘特图", "请帮我整理 PDCA 的实施步骤", "鱼骨图和5Why有什么区别"])
 def test_general_request(q):
-    assert public_query(q)
+    assert bool(public_query(q)) == (q == Q)
 
 
 @pytest.fixture
@@ -58,9 +58,9 @@ def test_real_miss_uses_web_and_no_knowledge_write(service):
 
 def test_library_first_and_insufficient_does_not_send_evidence(service):
     rag, search, llm = service
-    title = "帕累托图"
+    title = "触控屏模组生产帕累托图"
     rag.store.apply_document_snapshot([PreparedDocument("one", title, "one", "hash",
-        (Chunk("c", "one", title, "什么是帕累托图 内部记录甲"),))])
+        (Chunk("c", "one", title, Q + " 内部记录甲"),))])
     llm.complete_json.return_value = {"status": "answerable", "answer": "本地说明", "clarifying_question": ""}
     assert rag.answer(Q).text == "本地说明"
     assert not search.fetch.called
@@ -103,10 +103,10 @@ def test_timeout_and_scope(service):
 
 def test_private_case_is_reduced_to_constant_topic(service):
     rag, search, llm = service
-    q = "客户甲的731024D产品，如何使用帕累托图分析？"
+    q = "客户甲的731024D触控模组生产中，如何使用帕累托图分析？"
     answer = rag.answer(q)
     assert "公司依据" in answer.text and "来源于网络" in answer.text
-    assert search.fetch.call_args.args == ("质量管理 帕累托图分析方法",)
+    assert search.fetch.call_args.args == ("触控屏模组生产 帕累托图不良分析",)
     for secret in ("客户甲", "731024"):
         assert secret not in repr(llm.complete_json.call_args) + answer.text
 
@@ -135,10 +135,10 @@ def test_api_only_gets_public_terms(monkeypatch):
     from io import BytesIO
     opener.open.return_value = BytesIO(json.dumps(raw).encode())
     monkeypatch.setattr("urllib.request.build_opener", lambda *args: opener)
-    assert WebSearch("dummy").fetch("帕累托图") == [ITEM]
+    assert WebSearch("dummy").fetch(public_query(Q)) == [ITEM]
     req = opener.open.call_args.args[0]
     assert req.full_url == "https://api.minimax.cn/v1/coding_plan/search"
-    assert json.loads(req.data) == {"q": "帕累托图"}
+    assert json.loads(req.data) == {"q": public_query(Q)}
     assert opener.open.call_args.kwargs["timeout"] <= 10
 
 
@@ -154,7 +154,7 @@ def test_quote_can_match_a_unique_different_result_without_citing_wrong_url(serv
 def test_no_search_on_unavailable_or_ambiguous_local_service(service):
     rag, search, llm = service
     rag.store.apply_document_snapshot([PreparedDocument("one", "帕累托图", "one", "hash",
-        (Chunk("c", "one", "帕累托图", "什么是帕累托图 内部记录甲"),))])
+        (Chunk("c", "one", "帕累托图", Q + " 内部记录甲"),))])
     llm.complete_json.return_value = {"status": "ambiguous", "answer": "", "clarifying_question": "哪一类？"}
     assert rag.answer(Q).status == "ambiguous" and not search.fetch.called
     llm.complete_json.side_effect = RuntimeError("local transport error")
@@ -165,7 +165,7 @@ def test_no_search_on_unavailable_or_ambiguous_local_service(service):
 
 @pytest.mark.parametrize("q", ["项目 XQ-204 的黑屏原因怎么分析", "客户甲的黑屏原因有哪些", "如何分析HBW-PZ-102产品黑屏"])
 def test_sensitive_context_never_becomes_search_text(q):
-    assert public_query(q) == "液晶屏黑屏原因排查方法"
+    assert public_query(q) == ""
 
 
 def test_no_mention_or_secret_in_title(service):
@@ -212,7 +212,7 @@ def test_not_standalone_public_request(q):
 def test_library_answer_rejected_as_unsafe_must_not_trigger_search(service):
     rag, search, llm = service
     rag.store.apply_document_snapshot([PreparedDocument("a", "帕累托图", "a", "hash",
-        (Chunk("c", "a", "帕累托图", "什么是帕累托图"),))])
+        (Chunk("c", "a", "帕累托图", Q),))])
     llm.complete_json.return_value = {"status": "answerable", "answer": "https://example.com", "clarifying_question": ""}
     assert "来源于网络" not in rag.answer(Q).text
     assert not search.fetch.called
@@ -235,3 +235,49 @@ def test_page_request_is_fulfilled_by_local_citation_not_treated_as_missing(serv
     sent = llm.complete_json.call_args.args[1]
     assert kept in sent and "注明页码" not in sent and "第 3 页" not in sent
     assert "第 3 页" in answer.text and not search.fetch.called
+
+
+@pytest.mark.parametrize("question", [
+    "什么是牛鞭效应？", "甘特图的制作步骤", "介绍帕累托图", "如何操作Excel", "什么是PDCA",
+    "如何制作咖啡气泡", "电脑黑屏怎么办", "如何维修电视黑屏", "手机摔坏触摸屏如何维修",
+    "触控屏幕模组生产 行业，如何做股票投资", "汽车焊接虚焊怎么处理", "什么是5Why",
+    "客户的731024D产品黑屏，如何分析原因？", "如何选择手机屏幕", "触控模组的客户报价是多少",
+])
+def test_non_industry_or_ambiguous_queries_do_not_leave_service(service, question):
+    rag, search, llm = service
+    assert not public_query(question)
+    answer = rag.answer(question)
+    assert not search.fetch.called and "来源于网络" not in answer.text
+
+
+@pytest.mark.parametrize("q,term", [
+    ("客户甲的731024D触控模组全贴合后有气泡，如何排查？", "气泡"),
+    ("OCA全贴合工艺原理", "贴合"), ("触控屏模组产线如何防静电", "静电"),
+    ("LCM生产中ACF绑定不良的原因", "ACF"), ("电容触摸屏生产时怎么检测跳点", "跳点"),
+    ("TP模组黑屏故障分析", "黑屏"), ("触摸屏生产中如何使用鱼骨图", "鱼骨图"),
+])
+def test_only_canonical_touch_manufacturing_topics(q, term):
+    key = public_query(q)
+    assert "触控屏模组" in key and term in key and "731024" not in key and "客户" not in key
+
+
+def test_unrelated_search_results_are_never_sent_to_summary(service):
+    rag, search, llm = service
+    search.fetch.return_value = [dict(ITEM, title="触摸屏", snippet="电脑黑屏如何维修，重装系统和显卡驱动即可。")]
+    assert "来源于网络" not in rag.answer(Q).text and not llm.complete_json.called
+
+
+def test_transport_rejects_unapproved_query(monkeypatch):
+    opener = Mock()
+    monkeypatch.setattr("urllib.request.build_opener", lambda *a: opener)
+    assert WebSearch("fake").fetch("触控屏模组 其他机密") == []
+    assert not opener.open.called
+
+
+def test_industry_evidence_must_match_query_and_manufacturing_context():
+    from feishu_rag.network_answer import _relevant
+    key = public_query("触控屏生产中ACF绑定不良怎么排查")
+    assert _relevant(key, "TFT LCD display production", "ACF bonding on a touch panel")
+    assert not _relevant(key, "足球俱乐部", "ACF football club standings")
+    assert not _relevant(key, "触控屏生产", "如何操作办公软件")
+    assert not _relevant(key, "手机维修", "显示模组 ACF 绑定返修")
