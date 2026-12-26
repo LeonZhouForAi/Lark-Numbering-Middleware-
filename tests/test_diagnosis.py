@@ -35,6 +35,7 @@ def case(tmp_path):
 @pytest.mark.parametrize("question,key", [(ACF, "ACF"), (BUBBLE, "气泡"), (JUMP, "跳点")])
 def test_industry_diagnosis_keeps_evidence_and_order(case, question, key):
     rag, web, llm = case
+    web.fetch.return_value[0]["title"] = {ACF: "ACF绑定", BUBBLE: "OCA全贴合", JUMP: "触控屏测试"}[question]
     web.fetch.return_value[0]["snippet"] = f"触控模组生产{key}案例。{SAMPLE['quote']}，造成接触不良。"
     text = rag.answer(question).text
     assert "来源于网络" in text and "https://example.org/process" in text

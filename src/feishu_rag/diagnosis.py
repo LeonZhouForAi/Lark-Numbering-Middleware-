@@ -44,6 +44,8 @@ def _compact(value):
 def analyse(question, bodies, llm, unsafe, purpose):
     """Keep a single evidence id per complete row. Never mix fields from different hypotheses."""
     prompt = _PROMPT
+    if "对照验证方法" in question:
+        prompt += "用户在追问如何验证。原因和改善各用一句短语，重点写明样品分组、唯一变量、观察指标与支持或否定的依据。"
     structural = re.search(r"凸耳|挂耳|安装耳|固定耳|支耳|折弯|翘曲|干涉", question)
     if structural:
         prompt += (

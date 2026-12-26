@@ -47,7 +47,9 @@ _TOPICS = (
     (r"跳点|鬼点|漂移|误触|乱跳", "触控跳点漂移误触原因和检测"),
     (r"断线|断触|触摸失灵|触控失灵|触摸不良|触控不良", "触控断触失灵失效分析"),
     (r"黑屏|不亮|无显示", "液晶显示模组黑屏不良原因排查"),
-    (r"漏光|白斑|亮斑|花屏|闪屏|亮点|暗点|亮线|黑点|白点|异物|mura|色差", "显示缺陷漏光亮点异物Mura检测"),
+    (r"导光板.*白点|白点.*导光板", "背光模组导光板白点"),
+    (r"黄斑|发黄|泛黄", "显示模组黄斑发黄"),
+    (r"漏光|白斑|亮斑|花屏|闪屏|亮点|暗点|亮线|黑点|白点|异物|mura|色差", "显示模组白斑漏光亮点异物Mura检测"),
     (r"静电|esd", "静电防护 ESD 控制"),
     (r"acf|异方性导电|anisotropic conductive", "ACF绑定不良原因及改善"),
     (r"cog|fog|cof|fob|邦定|绑定|热压", "COG FOG 绑定热压工艺"),
@@ -78,21 +80,153 @@ _CAUSE_KEYS[_SECTOR + " 背光模组背板凸耳成形"] = "液晶显示背光�
 _ALLOWED.update({cause_key: _ALLOWED[key] for key, cause_key in _CAUSE_KEYS.items()})
 
 
+# Recognise workshop shorthand locally. Only fixed topics, never the raw message, can leave the service.
+_PART = re.compile(
+    r"触控|触摸屏|液晶|显示模组|背光|导光板|偏光片|偏振片|全贴合|光学胶|"
+    r"(?<![a-z])(?:tp|ctp|lcm|tft|lcd|blu|oca|acf|cog|fog|cof)(?![a-z])", re.I)
+_OTHER = re.compile(r"电脑黑屏|电视黑屏|汽车支架|汽车焊接|啤酒|饮料|咖啡|键盘|手机摔|手机维修|鞋底|墙面|家具")
+_SYMPTOM = re.compile(
+    r"气泡|起泡|脱胶|起翘|翘边|分层|跳点|断触|黑屏|漏光|亮斑|白斑|白点|黄斑|发黄|发白|"
+    r"闪屏|花屏|触摸失灵|触控失灵|虚压|虚焊|断线|压偏|偏位|开路|短路|异响|变形|高低差|不良|良率差|异常|失效|不亮|mura", re.I)
+_FOLLOW = re.compile(
+    r"(?:那|这个|这类|这种情况|接着|再|具体|请问|应该|要|该|后续)*"
+    r"(?:怎么|如何|怎样|为啥|为什么|咋|可能|还有|有什么|有哪些|是否需要|能否|帮我|请|再)*"
+    r"(?:其他风险|判断|判定|什么原因|原因|分析|查|排查|验证|确认|检查|测|检测|处理|解决|改善|改进|预防|对策|风险点|注意事项|做对照|做实验)"
+    r"(?:一下|方法|步骤|方案|呢|吗|有哪些|比较好|啊|呀|了)*$")
+_BARE = re.compile(
+    r"(?:出现|发生|有时|有|又|还是|有点|总是|一直|反复|偶尔|局部|边缘|两边|左边|右边|整机|客户反馈)*"
+    r"(气泡|起泡|脱胶|起翘|分层|跳点|断触|黑屏|漏光|白斑|白点|黄斑|闪屏|花屏|异响|不亮|变形|高低差|虚压|虚焊)"
+    r"(?:了|怎么办|怎么处理|什么原因|咋回事|怎么排查|怎么验证|呢|啊)*$")
+# Compose a safe component + symptom pair instead of predicting every wording of a fault.
+_COMPONENTS = {
+    "OCA全贴合": r"全贴合|(?<![a-z])OCA(?![a-z])|光学胶|光学贴合",
+    "ACF绑定": r"ACF|异方性导电|各向异性导电",
+    "偏光片": r"偏光片|偏振片|偏光膜",
+    "导光板": r"导光板|LGP",
+    "背光模组": r"背光|(?<![a-z])BLU(?![a-z])|backlight",
+    "FPC": r"FPC|柔性线路板|软排线",
+    "液晶显示模组": r"LCM|LCD|液晶|显示模组",
+    "触控屏": r"触控屏|触摸屏|触控模组|触摸模组|电容屏|CTP|(?<![a-z])TP(?![a-z])",
+}
+_DEFECTS = {
+    "气泡": r"气泡|起泡|鼓泡|冒泡",
+    "脱胶": r"脱胶|开胶|分层|剥离",
+    "起翘": r"翘起|起翘|翘曲|翘边|翘起来",
+    "跳点": r"跳点|鬼点|乱跳|误触",
+    "黑屏": r"黑屏|不亮|无显示",
+    "白点": r"白点|亮点|暗点",
+    "白斑": r"白斑|亮斑|光斑",
+    "黄斑发黄": r"黄斑|发黄|黄变",
+    "漏光": r"漏光|光泄漏",
+    "触控失效": r"触控失效|触摸失灵|不灵敏|断触|触控失灵",
+    "发白": r"发白|泛白",
+    "异物": r"异物|杂质|脏污|灰尘|尘点",
+    "划伤": r"划伤|划痕|刮伤|刮花",
+}
+_PAIRS = {}
+for component in _COMPONENTS:
+    for defect, symptom_pattern in _DEFECTS.items():
+        key = f"{_SECTOR} {component} {defect}"
+        _PAIRS[key] = component
+        _ALLOWED[key] = re.compile(symptom_pattern, re.I)
+        _CAUSE_KEYS[key] = key + " 失效原因与机理"
+        _ALLOWED[_CAUSE_KEYS[key]] = _ALLOWED[key]
+
+_VERIFY = {k: v + " 对照验证方法" for k, v in _CAUSE_KEYS.items()}
+_ALLOWED.update({v: _ALLOWED[k] for k, v in _VERIFY.items()})
+_PAIR_SOURCES = {term: re.compile(_COMPONENTS[part], re.I) for k, part in _PAIRS.items()
+                 for term in (k, _CAUSE_KEYS[k], _VERIFY[k])}
+
+
+def _component(text):
+    text = text.removeprefix(_SECTOR)
+    return next((name for name, pattern in _COMPONENTS.items() if re.search(pattern, text, re.I)), "")
+
+
+def _defect(text):
+    return next((name for name, pattern in _DEFECTS.items() if re.search(pattern, text, re.I)), "")
+
+
+
+def _normal(question):
+    if not isinstance(question, str) or not 2 <= len(question.strip()) <= 500:
+        return ""
+    text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", question)).strip("。?!.，,")
+    if _EXCLUDED.search(text) or _OTHER.search(text):
+        return ""
+    for pattern, word in (
+        ("冒泡|鼓泡|起泡", "气泡"), ("开胶|掉胶", "脱胶"), ("耳仔|耳朵|耳片", "凸耳"),
+        ("一高一低|不一样高|高低不一|一个高一个低", "高低差"), ("乱跳|鬼点", "跳点"),
+        ("发黄|泛黄", "发黄"), ("亮不起来|点不亮", "不亮"),
+    ):
+        text = re.sub(pattern, word, text)
+    return text
+
+
+def _topic(text):
+    if not text:
+        return ""
+    part, symptom = _component(text), _defect(text)
+    if part and symptom and not re.search(r"凸耳|挂耳|支耳|固定耳|安装耳", text):
+        return f"{_SECTOR} {part} {symptom}"
+    # One strong process name, or an industry component plus a symptom, is enough.
+    if not (_SPECIAL.search(text) or (_SCREEN.search(text) and _PROCESS.search(text))
+            or (_PART.search(text) and (_SYMPTOM.search(text) or _PROCESS.search(text)))
+            or re.search(r"全贴合|偏光片|导光板|背光模组|触控模组|^(?:ACF|OCA|LCM|CTP|COG|FOG)$", text, re.I)):
+        return ""
+    return next((key for key in _CAUSE_KEYS if key not in _PAIRS and _ALLOWED[key].search(text)), "")
+
+
 def public_query(question: str) -> str:
-    if not isinstance(question, str) or not 2 <= len(question) <= 160 or re.search(r"[\r\n]", question):
+    text = _normal(question)
+    key = _topic(text)
+    if not key:
         return ""
-    text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", question))
-    if _EXCLUDED.search(text):
-        return ""
-    if not (_SPECIAL.search(text) or (_SCREEN.search(text) and _PROCESS.search(text))):
-        return ""
-    key = next((key for key in _CAUSE_KEYS if _ALLOWED[key].search(text)), "")
-    return _CAUSE_KEYS[key] if key and diagnosis.requested(text) else key
+    if "验证" in text or "做对照" in text or "做实验" in text:
+        return _VERIFY[key]
+    if diagnosis.requested(text) or ((key in _PAIRS or _SYMPTOM.search(text)) and not re.search(r"定义|什么是|是什么意思|原理|区别", text)):
+        return _CAUSE_KEYS[key]
+    return key
+
+
+def pending_symptom(question):
+    match = _BARE.fullmatch(_normal(question))
+    return match[1] if match else ""
+
+
+def conversation_turn(question, previous):
+    """Return a local lookup phrase plus a minimal, expiring context (no names or raw messages)."""
+    text = _normal(question)
+    if not text:
+        return question, None
+    old = previous[2] if previous and previous[1] == "industry" else ""
+    if old in _CAUSE_KEYS and len(text) <= 32 and (_FOLLOW.fullmatch(text) or text in {"为什么", "为啥", "还有呢", "咋回事"}):
+        return old + " 不良原因 " + text, ("", "industry", old)
+    if previous and previous[1] == "symptom" and _BARE.fullmatch(previous[2]) and (_PART.search(text) or _component(text)):
+        if not _SYMPTOM.search(text):
+            text += previous[2]
+            question = text + " 原因排查"
+    symptom = pending_symptom(question)
+    if symptom:
+        component = _PAIRS.get(old) or _component(old)
+        if previous and previous[1] == "component" and previous[2] in _COMPONENTS:
+            component = previous[2]
+        if component:
+            question = component + " " + symptom + " 原因排查"
+            text = _normal(question)
+        else:
+            return question, ("", "symptom", symptom)
+    key = _topic(text)
+    if not key and _component(text) and len(text) <= 12:
+        return question, ("", "component", _component(text))
+    return question, ("", "industry", key) if key else None
 
 
 def _relevant(query, title, snippet):
     # A generic document with a matching title alone is not a manufacturing source.
     text = title + " " + snippet
+    if query in _PAIR_SOURCES and not _PAIR_SOURCES[query].search(text):
+        return False
     return (not _EXCLUDED.search(text) and _ALLOWED[query].search(snippet)
             and (_SPECIAL.search(text) or (_SCREEN.search(text) and _PROCESS.search(text))))
 
@@ -181,7 +315,7 @@ class WebSearch:
                 break
         if not sources:
             return ""
-        if query in _CAUSE_KEYS.values():
+        if query in _CAUSE_KEYS.values() or query in _VERIFY.values():
             body, refs = diagnosis.analyse(query, [s[1] for s in sources], llm,
                                            lambda v: unsafe(v) or _BAD_TEXT.search(v) or _EXCLUDED.search(v),
                                            "web_answer")

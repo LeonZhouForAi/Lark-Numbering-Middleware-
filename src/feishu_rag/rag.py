@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from .document_metadata import bom_model
-from .network_answer import public_query
+from .network_answer import pending_symptom, public_query
 from . import diagnosis
 from .faq import FaqService
 from .exact_query import ExactQueryService
@@ -404,7 +404,10 @@ class RagService:
             return local
         query = public_query(question)
         if not query:
-            return replace(local, text=local.text + "\n仅限触控屏幕模组生产相关问题联网检索，本次未联网。")
+            if symptom := pending_symptom(question):
+                return RagAnswer(f"“{symptom}”是在哪个部件或工序发现的？直接回复部件或工序名称即可。",
+                                 [], "ambiguous", knowledge_revision=revision)
+            return replace(local, text=local.text + "\n本次未联网。如涉及触控屏模组生产，可补充部件或工序。")
         try:
             answer = self.web_search.answer(query, self.qa_llm, self._unsafe_report_text)
         except Exception as exc:

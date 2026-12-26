@@ -12,7 +12,7 @@ import time
 from dataclasses import replace
 from typing import Any
 
-from .network_answer import WebSearch
+from .network_answer import WebSearch, conversation_turn
 from .attachment_parse import parse_attachment, validate_filename
 from .attachment_tasks import ATTACHMENT_CONTROLS, AttachmentAnalysis, AttachmentAnswer, AttachmentWorkspace, wants_attachment
 from .config import ConfigError, Settings
@@ -421,6 +421,7 @@ def handle_event(
             if progress and (document or _PPT_REVIEW.search(question or "")):
                 progress.phase = "正在整理报告" if document and not document.review else "正在核对报告及证据"
             quality = None
+            lookup_question = question
             study = None
             use_attachment = False
             staging = following = False
@@ -445,8 +446,11 @@ def handle_event(
                     store.remember_quality_context(actor_id, chat_id, ("", "attachment", ""))
                 elif not staging and not following:
                     quality = rag.lookup_topic(question, previous) if isinstance(rag, RagService) else quality_lookup(question, previous)
-                    if quality or previous:
-                        store.remember_quality_context(actor_id, chat_id, quality)
+                    state = quality
+                    if not (quality or document) and isinstance(rag, RagService) and rag.web_search:
+                        lookup_question, state = conversation_turn(question, previous)
+                    if state or previous:
+                        store.remember_quality_context(actor_id, chat_id, state)
             if staging or following:
                 workspace = AttachmentWorkspace(store)
                 if staging:
@@ -506,7 +510,7 @@ def handle_event(
                             else:
                                 answer = AttachmentAnalysis(workspace, rag).answer(actor_id, chat_id, question, message_id)
             if answer is None:
-                answer = rag.answer(question)
+                answer = rag.answer(lookup_question)
             answer_text = answer.text
         image_key = None
         lesson_image = getattr(answer, "lesson_image", None)

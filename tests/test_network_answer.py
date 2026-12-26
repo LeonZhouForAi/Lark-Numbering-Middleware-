@@ -281,3 +281,94 @@ def test_industry_evidence_must_match_query_and_manufacturing_context():
     assert not _relevant(key, "足球俱乐部", "ACF football club standings")
     assert not _relevant(key, "触控屏生产", "如何操作办公软件")
     assert not _relevant(key, "手机维修", "显示模组 ACF 绑定返修")
+
+
+@pytest.mark.parametrize("q,term", [
+    ("全贴合起泡", "气泡"), ("ACF虚压", "ACF"), ("偏光片起翘", "偏光片"),
+    ("背光耳朵一高一低", "凸耳"), ("导光板白点", "白点"), ("LCM白斑", "白斑"),
+    ("TP跳点", "跳点"), ("背光漏光", "漏光"), ("触控屏开胶", "脱胶"),
+    ("背光模组\n两个耳仔不一样高，咋回事？", "凸耳"),
+    ("触控模组黄斑", "黄斑"), ("触摸屏模组组装后屏幕发黄", "发黄"),
+    ("客户编号12345678 " + "现场反馈 " * 35 + "OCA全贴合后冒泡", "气泡"),
+])
+def test_shorthand_is_mapped_to_anonymous_diagnosis(q, term):
+    from feishu_rag.network_answer import _CAUSE_KEYS
+    key = public_query(q)
+    assert term in key and key in _CAUSE_KEYS.values()
+    assert "客户" not in key and "12345678" not in key
+
+
+def _chat(rag, q, mid, owner="user", chat="chat"):
+    from feishu_rag.web import handle_event
+    feishu = Mock()
+    event = {"header": {"event_type": "im.message.receive_v1"}, "event": {
+        "sender": {"sender_type": "user", "sender_id": {"open_id": owner}},
+        "message": {"chat_id": chat, "message_id": mid, "message_type": "text",
+                    "content": json.dumps({"text": q})}}}
+    handle_event(event, rag, feishu, "")
+    return feishu.reply_text.call_args.args[1]
+
+
+def test_chat_clarification_then_followup_no_raw_text(service):
+    rag, search, llm = service
+    assert "工序" in _chat(rag, "起泡了", "one")
+    assert not search.fetch.called
+    _chat(rag, "是全贴合", "two")
+    assert "气泡" in search.fetch.call_args.args[0]
+    search.fetch.reset_mock()
+    _chat(rag, "怎么验证？", "other", owner="other")
+    _chat(rag, "怎么验证？", "another", chat="other")
+    assert not search.fetch.called
+    _chat(rag, "怎么验证？", "three")
+    assert "气泡" in search.fetch.call_args.args[0]
+    assert "验证" in search.fetch.call_args.args[0]
+    search.fetch.reset_mock()
+    _chat(rag, "差旅报销流程", "four")
+    _chat(rag, "怎么改善", "five")
+    assert not search.fetch.called
+
+
+def test_chat_industry_followup_switch_and_private_fields(service):
+    rag, search, llm = service
+    _chat(rag, "客户甲731024D全贴合气泡", "first")
+    state = repr(rag.store.quality_context("user", "chat"))
+    assert "客户甲" not in state and "731024" not in state
+    _chat(rag, "那怎么排查", "follow")
+    assert "气泡" in search.fetch.call_args.args[0] and search.fetch.call_count == 2
+    _chat(rag, "TP跳点", "switch")
+    _chat(rag, "可能什么原因", "again")
+    assert "跳点" in search.fetch.call_args.args[0] and search.fetch.call_count == 4
+
+
+@pytest.mark.parametrize("q", ["汽车开胶", "电脑黑屏", "饮料起泡", "游戏里的TP怎么用",
+                               "LCM工资", "请提供ACF虚压的客户图纸", "背光键盘漏光"])
+def test_short_phrases_still_exclude_non_manufacturing_and_private_requests(q):
+    assert not public_query(q)
+
+
+def test_component_and_defect_both_survive_followups():
+    from feishu_rag.network_answer import conversation_turn, _relevant
+    _, ctx = conversation_turn("客户甲的OCA全贴合起泡", ())
+    for follow in ("怎么判断？", "怎么验证？", "那怎么改善呢"):
+        phrase, ctx = conversation_turn(follow, ctx)
+        key = public_query(phrase)
+        assert "全贴合" in key and "气泡" in key and "客户甲" not in key
+        assert not _relevant(key, "ACF绑定工艺", "显示模组生产中绑定IC压合会产生气泡")
+        assert _relevant(key, "触摸屏全贴合气泡分析", "OCA贴合时胶层中残留气泡")
+    _, ctx = conversation_turn("TP跳点", ctx)
+    phrase, ctx = conversation_turn("黑屏", ctx)
+    assert "黑屏" in public_query(phrase) and "跳点" not in public_query(phrase)
+
+
+@pytest.mark.parametrize("first,second", [("TP模组", "有时跳点"), ("有时跳点", "TP模组"),
+                                         ("触控屏", "黑屏了"), ("漏光了", "背光模组")])
+def test_context_works_in_both_orders(first, second):
+    from feishu_rag.network_answer import conversation_turn
+    _, ctx = conversation_turn(first, ())
+    phrase, _ = conversation_turn(second, ctx)
+    assert public_query(phrase) and "失效原因" in public_query(phrase)
+
+
+@pytest.mark.parametrize("q", ["TP触控失效", "FPC翘起来了", "背光发白", "OCA有杂质", "偏光片有划痕"])
+def test_new_combinations(q):
+    assert "失效原因" in public_query(q)
