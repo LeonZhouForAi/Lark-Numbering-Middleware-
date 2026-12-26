@@ -60,3 +60,22 @@ def test_confirmed_cause_takes_priority():
         report.draft(req, [], [], llm, RagService._unsafe_report_text)
     assert not mock.call_args.kwargs["hypotheses"]
     assert not report._inspection_hints("未发现亮点")
+
+
+
+def test_short_case_prioritises_causes_single_request():
+    model = Mock()
+    model.complete_json.return_value = {"hypotheses": [ROW]}
+    req = parse_document_request(CASE + "，生成8D报告")
+    with patch.object(report, "render", return_value=b"draft"):
+        report.draft(req, [], [], model, RagService._unsafe_report_text)
+    prompt, payload = model.complete_json.call_args.args
+    assert len(prompt) < 410 and payload == CASE and "hypotheses" in prompt
+    assert model.complete_json.call_args.kwargs["advice_timeout"] == 30
+
+
+def test_bright_point_workflow_does_not_copy_reference_counts_or_status():
+    rows = report._bright_point_checks()
+    assert len(rows) >= 4 and all(row[-1] == "待核对" for row in rows)
+    assert all(term in str(rows) for term in ["像素", "背光", "贴合", "装配"])
+    assert all(term not in str(rows) for term in ["20%", "已接收", "5片", "T736", "HJR"])
