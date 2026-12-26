@@ -420,7 +420,7 @@ class RagService:
                 return replace(local, text="未找到足以确认原因的行业资料。\n【现场初查建议】" + triage,
                                knowledge_revision=revision)
             return replace(local, text=local.text + "\n联网未找到能核实的触控屏幕模组生产行业资料。")
-        if checks := (diagnosis.line_check(question) or diagnosis.assembly_check(question)):
+        if checks := diagnosis.assembly_check(question):
             answer += "\n\n【现场核对建议】" + checks
         if query != question.strip():
             answer = ("【公司依据】未查到可确认的内部依据，具体要求请核对受控文件。\n\n"

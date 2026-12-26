@@ -444,3 +444,36 @@ def test_horizontal_and_vertical_are_not_interchangeable():
 def test_standards_never_turn_into_diagnosis(q):
     from feishu_rag.diagnosis import requested
     assert not public_query(q) and not requested(q)
+
+
+
+@pytest.mark.parametrize("q,required,absent", [
+    ("LCD产生亮线的原因有哪些", "横线", "已确认根因"),
+    ("LCD竖亮线", "列驱动", "行驱动"),
+    ("LCD横亮线", "行驱动", "列驱动"),
+    ("LCD竖亮线怎么验证", "交叉验证", "行驱动"),
+])
+def test_line_reference_direction_is_checked_at_runtime(monkeypatch, q, required, absent):
+    from io import BytesIO
+    page = (b"<p>Vertical lines (source lines) horizontal lines (gate lines) "
+            b"GATE DRIVER IC TERMINALS source driver IC or the wiring "
+            b"thick band-like line not properly crimped wiring was broken</p>")
+    opener = Mock()
+    opener.open.return_value = BytesIO(page)
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: opener)
+    result = WebSearch("unused").answer(public_query(q), Mock(), lambda x: False)
+    assert required in result and absent not in result
+    assert all(t in result for t in ["来源于网络", "待验证", "排查方法", "验证方法", "改善建议", "nexty-ele.com"])
+    request = opener.open.call_args.args[0]
+    assert request.full_url == "https://www.nexty-ele.com/en/technical-column/lcd_01/"
+    assert request.data is None and not request.has_header("Authorization")
+
+
+def test_unverified_reference_cannot_be_cited(monkeypatch):
+    from io import BytesIO
+    opener = Mock()
+    opener.open.side_effect = [BytesIO(b"<p>unrelated page</p>"),
+                               BytesIO(b'{"organic":[],"base_resp":{"status_code":0}}')]
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: opener)
+    assert not WebSearch("unused").answer(public_query("LCD亮线"), Mock(), lambda x: False)
+    assert opener.open.call_count == 2

@@ -1,6 +1,7 @@
 """Public web lookup. Only a standalone public query crosses the search boundary."""
 from __future__ import annotations
 
+import html
 import json
 import re
 import unicodedata
@@ -303,6 +304,70 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_LINE_URL = "https://www.nexty-ele.com/en/technical-column/lcd_01/"
+
+
+def _line_reference():
+    """Fetch only the public engineering note, without the search key or user data."""
+    request = urllib.request.Request(_LINE_URL)
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=5) as response:
+            data = response.read(512001)
+        if len(data) > 512000:
+            return ""
+        visible = re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1>", " ", data.decode("utf-8", "replace"))
+        text = " ".join(html.unescape(re.sub(r"<[^>]*>", " ", visible)).lower().split())
+        start = text.find("vertical lines (source lines)")
+        passage = text[start:start+2000] if start >= 0 else ""
+        # If the supporting section changes, revert to normal industry search.
+        if all(phrase in passage for phrase in (
+            "horizontal lines (gate lines)", "gate driver ic terminals",
+            "source driver ic or the wiring", "thick band-like line", "not properly crimped", "wiring was broken",
+        )):
+            return passage
+    except OSError:
+        pass
+    return ""
+
+
+def _line_answer(query):
+    """Separate online driver topology from proposed shop-floor experiments."""
+    symptom = _LINE_TERMS[query]
+    vertical = symptom.startswith("竖")
+    horizontal = symptom.startswith("横")
+    lines = [_LABEL + " LCD 线缺陷排查方向，实际根因待验证。[1]"]
+    if not horizontal:
+        lines.append("竖线优先查列驱动（Source）输出及对应数据线。")
+    if not vertical:
+        lines.append("横线优先查行驱动（Gate）端子及对应栅线。")
+    if not vertical and not horizontal:
+        lines.append("目前未说明方向，请先区分横线或竖线，再区分单线还是连续多线。")
+    channel = "列驱动" if vertical else "行驱动" if horizontal else "对应驱动"
+    trace = "列数据线" if vertical else "行栅线" if horizontal else "行列线路"
+    if query in _VERIFY.values():
+        lines.append("\n【交叉验证】用同一测试图，先用良品确认治具，再交叉互换样品和治具，每次只换一项。"
+                     "线跟治具走，优先查测试链路；跟模组走且位置固定，再做以下验证。")
+    lines.extend([
+        "\n【现场分析建议】先切换黑、白、红、绿、蓝画面，记录异常是否固定。",
+        f"1、可能原因（待验证）　面板{trace}局部断路或损伤，可能使固定位置的像素显示异常。",
+        "排查方法　记录线的坐标及起止位置，查来料点灯、绑定前后和装配后的同一位置。",
+        "验证方法　固定测试条件，比较同一件在各工序的图像。若绑定前已在相同位置出现，优先查面板线路，"
+        "再按受控方法核对对应通道通断。",
+        "改善建议（验证后）　按首次异常工序追溯批次，核对周转防护和治具接触位置。",
+        f"\n2、可能原因（待验证）　{channel}端子连接异常，可能影响一个或多个通道。",
+        "排查方法　对照通道位置检查绑定对位、压痕、异物及工艺记录。",
+        "验证方法　同批同条件对比良品和异常品。若绑定后才出现，且异常通道与连接异常位置一致，"
+        "再按批准方法复核电连接，不能仅凭线的方向判定绑定不良。",
+        "改善建议（验证后）　按实证纠正对位、清洁或压合一致性，复测原异常画面。不要直接调整量产参数。",
+        "\n[1] NEXTY Electronics｜LCD 线缺陷与驱动线路（图 14）",
+        _LINE_URL,
+    ])
+    return "\n".join(lines)
+
+
+_VERIFIED_NOTE = object()
+
+
 class WebSearch:
     def __init__(self, key):
         self._key = key
@@ -318,6 +383,8 @@ class WebSearch:
     def fetch(self, query):
         if query not in _ALLOWED:
             return []
+        if query in _LINE_TERMS and _line_reference():
+            return [_VERIFIED_NOTE]
         request = urllib.request.Request(
             _ENDPOINT, data=json.dumps({"q": query}).encode(),
             headers={"Content-Type": "application/json", "Authorization": "Bearer " + self._key},
@@ -337,6 +404,8 @@ class WebSearch:
             return ""
         sources, seen = [], set()
         for item in self.fetch(query):
+            if item is _VERIFIED_NOTE and query in _LINE_TERMS:
+                return _line_answer(query)
             if not isinstance(item, dict) or not _safe_link(item.get("link")):
                 continue
             title, snippet = item.get("title"), item.get("snippet")
