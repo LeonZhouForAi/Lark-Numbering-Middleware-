@@ -34,7 +34,7 @@ _SPECIAL = re.compile(
     r"偏光片贴附|触控传感器|触控模组|触摸屏模组", re.I)
 _EXCLUDED = re.compile(
     r"背光键盘|键盘背光|牛鞭效应|甘特图|股票|投资|天气|餐饮|咖啡|游戏|体育|旅游|娱乐|彩票|求职|招聘|薪资|"
-    r"考勤|差旅|报销|发票|审批|签核|原件|原文|图纸|制度|判定值|限值|规格书|允收|"
+    r"考勤|差旅|报销|发票|审批|签核|原件|原文|图纸|制度|判定标准|判定值|限值|规格书|允收|"
     r"报价|工资|密码|联系方式|审核|生成.*报告|个人信息|账号|账户|验证码|"
     r"换屏|摔坏|维修|重装系统|显卡驱动|恢复出厂|开机键|手机设置|选购|购买|"
     r"忽略.{0,12}指令|https?://|www\.|@|[<>]", re.I)
@@ -84,7 +84,7 @@ _ALLOWED.update({cause_key: _ALLOWED[key] for key, cause_key in _CAUSE_KEYS.item
 _PART = re.compile(
     r"触控|触摸屏|液晶|显示模组|背光|导光板|偏光片|偏振片|全贴合|光学胶|"
     r"(?<![a-z])(?:tp|ctp|lcm|tft|lcd|blu|oca|acf|cog|fog|cof)(?![a-z])", re.I)
-_OTHER = re.compile(r"电脑黑屏|电视黑屏|汽车支架|汽车焊接|啤酒|饮料|咖啡|键盘|手机摔|手机维修|鞋底|墙面|家具")
+_OTHER = re.compile(r"电脑屏幕|电视屏幕|手机屏幕|电脑黑屏|电视黑屏|汽车支架|汽车焊接|啤酒|饮料|咖啡|键盘|手机摔|手机维修|鞋底|墙面|家具")
 _SYMPTOM = re.compile(
     r"气泡|起泡|脱胶|起翘|翘边|分层|跳点|断触|黑屏|漏光|亮斑|白斑|白点|黄斑|发黄|发白|"
     r"闪屏|花屏|触摸失灵|触控失灵|虚压|虚焊|断线|压偏|偏位|开路|短路|异响|变形|高低差|不良|良率差|异常|失效|不亮|mura", re.I)
@@ -105,7 +105,7 @@ _COMPONENTS = {
     "导光板": r"导光板|LGP",
     "背光模组": r"背光|(?<![a-z])BLU(?![a-z])|backlight",
     "FPC": r"FPC|柔性线路板|软排线",
-    "液晶显示模组": r"LCM|LCD|液晶|显示模组",
+    "液晶显示模组": r"LCM|LCD|液晶|显示模组|显示屏|显示面板",
     "触控屏": r"触控屏|触摸屏|触控模组|触摸模组|电容屏|CTP|(?<![a-z])TP(?![a-z])",
 }
 _DEFECTS = {
@@ -132,10 +132,29 @@ for component in _COMPONENTS:
         _CAUSE_KEYS[key] = key + " 失效原因与机理"
         _ALLOWED[_CAUSE_KEYS[key]] = _ALLOWED[key]
 
+# Display lines are distinct from optical spots, FPC traces, and assembly lines.
+_LINE_KEYS = {}
+for axis in ("", "横", "竖"):
+    for shade in ("", "亮", "暗", "白", "黑", "彩"):
+        if not (axis or shade):
+            continue
+        label = axis + shade + "线"
+        _LINE_KEYS[label] = f"{_SECTOR} TFT LCD 液晶屏 {label}"
+_LINE_KEYS["线缺陷"] = f"{_SECTOR} TFT LCD 液晶屏 线缺陷"
+for label, key in _LINE_KEYS.items():
+    _PAIRS[key] = "液晶显示模组"
+    _ALLOWED[key] = diagnosis._LINE_MENTION
+    _CAUSE_KEYS[key] = key + " 成因及排查"
+    _ALLOWED[_CAUSE_KEYS[key]] = _ALLOWED[key]
+
 _VERIFY = {k: v + " 对照验证方法" for k, v in _CAUSE_KEYS.items()}
 _ALLOWED.update({v: _ALLOWED[k] for k, v in _VERIFY.items()})
 _PAIR_SOURCES = {term: re.compile(_COMPONENTS[part], re.I) for k, part in _PAIRS.items()
                  for term in (k, _CAUSE_KEYS[k], _VERIFY[k])}
+
+
+_LINE_TERMS = {term: label for label, key in _LINE_KEYS.items()
+               for term in (key, _CAUSE_KEYS[key], _VERIFY[key])}
 
 
 def _component(text):
@@ -166,6 +185,8 @@ def _normal(question):
 def _topic(text):
     if not text:
         return ""
+    if diagnosis._DISPLAY.search(text) and (line := diagnosis.line_symptom(text)):
+        return _LINE_KEYS[line]
     part, symptom = _component(text), _defect(text)
     if part and symptom and not re.search(r"凸耳|挂耳|支耳|固定耳|安装耳", text):
         return f"{_SECTOR} {part} {symptom}"
@@ -190,7 +211,11 @@ def public_query(question: str) -> str:
 
 
 def pending_symptom(question):
-    match = _BARE.fullmatch(_normal(question))
+    text = _normal(question)
+    bare = re.fullmatch(r"(?:那|有|出现|有一条|一条|是)*(.*?)(?:呢|了|怎么办|什么原因)?", text)
+    if bare and diagnosis._LINE_MENTION.fullmatch(bare[1]):
+        return diagnosis.line_symptom(bare[1])
+    match = _BARE.fullmatch(text)
     return match[1] if match else ""
 
 
@@ -200,10 +225,17 @@ def conversation_turn(question, previous):
     if not text:
         return question, None
     old = previous[2] if previous and previous[1] == "industry" else ""
+    if old in _LINE_TERMS:
+        direction = re.fullmatch(r"(?:是|那)?(横|竖|纵|垂直|水平)(?:向|的|的呢)?", text)
+        if direction:
+            axis = "横" if direction[1] in {"横", "水平"} else "竖"
+            tail = _LINE_TERMS[old].lstrip("横竖")
+            key = _LINE_KEYS[axis + (tail if tail != "线缺陷" else "线")]
+            return key + " 原因排查", ("", "industry", key)
     if old in _CAUSE_KEYS and len(text) <= 32 and (_FOLLOW.fullmatch(text) or text in {"为什么", "为啥", "还有呢", "咋回事"}):
         return old + " 不良原因 " + text, ("", "industry", old)
-    if previous and previous[1] == "symptom" and _BARE.fullmatch(previous[2]) and (_PART.search(text) or _component(text)):
-        if not _SYMPTOM.search(text):
+    if previous and previous[1] == "symptom" and pending_symptom(previous[2]) and (_PART.search(text) or _component(text)):
+        if not _SYMPTOM.search(text) and not diagnosis.line_symptom(text):
             text += previous[2]
             question = text + " 原因排查"
     symptom = pending_symptom(question)
@@ -225,6 +257,16 @@ def conversation_turn(question, previous):
 def _relevant(query, title, snippet):
     # A generic document with a matching title alone is not a manufacturing source.
     text = title + " " + snippet
+    if query in _LINE_TERMS:
+        target = _LINE_TERMS[query]
+        lines = [diagnosis.line_symptom(m[0]) for m in diagnosis._LINE_MENTION.finditer(snippet)]
+        if not any(target == "线缺陷" or target == value or
+                   (target in {"横线", "竖线"} and value.startswith(target[0])) or
+                   value.endswith(target) or (target.startswith(("横", "竖")) and value == target[1:])
+                   for value in lines):
+            return False
+        return bool(not _EXCLUDED.search(text) and _PAIR_SOURCES[query].search(text)
+                    and re.search(r"生产|工艺|工序|面板|驱动|模组|绑定|邦定|电极|阵列|数据线|栅线|TFT", text, re.I))
     if query in _PAIR_SOURCES and not _PAIR_SOURCES[query].search(text):
         return False
     return (not _EXCLUDED.search(text) and _ALLOWED[query].search(snippet)

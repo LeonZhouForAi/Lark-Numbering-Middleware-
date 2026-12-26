@@ -4,8 +4,45 @@ import re
 import unicodedata
 
 
+# One vocabulary for intake, follow-ups, and routing to cause analysis.
+_LINE = re.compile(
+    r"(?P<direction>横向?|水平|竖向?|直向|纵向?|垂直)?(?:的)?"
+    r"(?P<color>亮|暗|白|黑|彩|红|绿|蓝|紫|粉)?(?:色)?线(?:条)?"
+)
+_LINE_MENTION = re.compile(
+    r"(?:横向?|水平|竖向?|直向|纵向?|垂直)(?:的)?(?:[亮暗白黑彩红绿蓝紫粉]色?)?线|"
+    r"[亮暗白黑彩红绿蓝紫粉]色?线|线缺陷|线不良"
+)
+_DISPLAY = re.compile(r"LCD|LCM|液晶|显示屏|显示模组|触控屏|触摸屏|显示面板|屏幕", re.I)
+
+
+def line_symptom(text):
+    found = _LINE_MENTION.search(text)
+    if not found:
+        return ""
+    match = _LINE.fullmatch(found[0])
+    if not match:
+        return "线缺陷"
+    direction, color = match["direction"] or "", match["color"] or ""
+    axis = ("横" if direction.startswith(("横", "水平")) else "竖") if direction else ""
+    if color in {"红", "绿", "蓝", "紫", "粉"}:
+        color = "彩"
+    return axis + color + "线"
+
+
+def line_check(text):
+    if not _DISPLAY.search(text) or not line_symptom(text):
+        return ""
+    return ("先记录线的方向、颜色、位置和首次出现工序，并区分单线、多线及间歇性线缺陷。用同一测试图切换黑、白、红、绿、蓝画面，"
+            "再用已知良好的治具与样品交叉验证。若异常随治具转移，先查测试链路；"
+            "若随模组且位置固定，再对比来料、绑定后和整机装配后的记录。")
+
+
 def requested(question):
     text = unicodedata.normalize("NFKC", question)
+    if (_DISPLAY.search(text) and line_symptom(text)
+            and not re.search(r"定义|区别|原理|判定标准|判定值|限值|允收|规格书|图纸|审核|生成.*报告|如何画", text)):
+        return True
     return bool(re.search(
         r"风险点|工艺风险|制程风险|风险有哪些|哪些风险|隐患|原因|成因|根因|排查|故障分析|异常分析|失效分析|不良分析|为何|怎么回事|为什么|"
         r"(?:不良|气泡|黑屏|跳点|漏光|断触|故障|异常|失效).{0,18}(?:分析|解决|改善|处理|怎么办)", text
@@ -44,6 +81,12 @@ def _compact(value):
 def analyse(question, bodies, llm, unsafe, purpose):
     """Keep a single evidence id per complete row. Never mix fields from different hypotheses."""
     prompt = _PROMPT
+    if line_symptom(question):
+        prompt += (
+            "聚焦LCD显示线缺陷，不要把亮线当成亮点、白斑或背光漏光。"
+            "若未给方向，不得假定是横线或竖线。若有依据，分清竖线的列驱动与横线的行驱动排查方向。"
+            "区分面板线路、驱动连接和测试链路，只采用有证据的假设，不建议带电按压或直接返修。"
+        )
     if "对照验证方法" in question:
         prompt += "用户在追问如何验证。原因和改善各用一句短语，重点写明样品分组、唯一变量、观察指标与支持或否定的依据。"
     structural = re.search(r"凸耳|挂耳|安装耳|固定耳|支耳|折弯|翘曲|干涉", question)

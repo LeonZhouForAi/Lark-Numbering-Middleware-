@@ -372,3 +372,75 @@ def test_context_works_in_both_orders(first, second):
 @pytest.mark.parametrize("q", ["TP触控失效", "FPC翘起来了", "背光发白", "OCA有杂质", "偏光片有划痕"])
 def test_new_combinations(q):
     assert "失效原因" in public_query(q)
+
+
+@pytest.mark.parametrize("question,term", [
+    ("LCD产生亮线的原因有哪些", "亮线"), ("LCD亮线", "亮线"), ("LCD有一道竖线", "竖线"),
+    ("液晶屏横线", "横线"), ("LCM出现暗线", "暗线"), ("TFT-LCD竖亮线", "竖亮线"),
+    ("LCD横向亮线是什么原因", "横亮线"), ("液晶面板垂直亮线", "竖亮线"),
+    ("LCD有条绿线", "彩线"), ("LCD白线", "白线"), ("显示模组线缺陷", "线缺陷"),
+    ("客户甲的731024D LCD有一条亮线，咋回事", "亮线"),
+])
+def test_lcd_line_defects(question, term):
+    from feishu_rag.network_answer import _CAUSE_KEYS
+    from feishu_rag.diagnosis import requested
+    key = public_query(question)
+    assert key in _CAUSE_KEYS.values() and term in key and "液晶" in key
+    assert requested(question)
+    assert "731024" not in key and "客户" not in key and "Mura" not in key
+
+
+def test_direction_followup_and_reset(service):
+    rag, web, llm = service
+    web.fetch.return_value = []
+    assert "工序" in _chat(rag, "亮线", "a")
+    assert not web.fetch.called
+    _chat(rag, "LCD", "b")
+    assert "亮线" in web.fetch.call_args.args[0]
+    _chat(rag, "竖的", "c")
+    assert "竖亮线" in web.fetch.call_args.args[0]
+    _chat(rag, "怎么验证？", "d")
+    assert "竖亮线" in web.fetch.call_args.args[0] and "验证" in web.fetch.call_args.args[0]
+    _chat(rag, "那横线呢", "e")
+    assert "横线" in web.fetch.call_args.args[0] and "竖" not in web.fetch.call_args.args[0]
+    web.fetch.reset_mock()
+    _chat(rag, "差旅管理规定", "f")
+    _chat(rag, "竖的", "g")
+    assert not web.fetch.called
+
+
+@pytest.mark.parametrize("q", ["电脑屏幕亮线怎么维修", "LCD电视换屏报价", "Excel怎么画横线", "交通标线白线",
+                               "生产线异常", "地铁绿线", "LCD供应商图纸判定值", "竖的"])
+def test_line_is_not_generic_permission(q):
+    assert not public_query(q)
+
+
+def test_lcd_does_not_cite_unrelated_articles():
+    from feishu_rag.network_answer import _relevant
+    key = public_query("LCD产生亮线的原因有哪些")
+    assert _relevant(key, "TFT LCD制程异常", "液晶面板的亮线可能来自线路接触异常。")
+    assert not _relevant(key, "液晶面板生产测试", "背光不均导致白斑及漏光。")
+    assert not _relevant(key, "交通道路施工", "画水平亮线用于标注道路")
+
+
+def test_lcd_no_public_evidence_still_has_local_triage(service):
+    rag, search, llm = service
+    search.fetch.return_value = []
+    a = rag.answer("LCD产生亮线的原因有哪些")
+    assert "来源于网络" not in a.text and "未找到" in a.text
+    assert "线的方向" in a.text and "交叉验证" in a.text
+    assert not llm.complete_json.called
+
+
+def test_horizontal_and_vertical_are_not_interchangeable():
+    from feishu_rag.network_answer import _relevant
+    for direction, other in (("横", "竖"), ("竖", "横")):
+        key = public_query("LCD" + direction + "亮线")
+        assert not _relevant(key, "液晶显示面板测试", f"面板{other}亮线的检查记录")
+        assert _relevant(key, "液晶显示面板测试", f"面板{direction}亮线的检查记录")
+
+
+@pytest.mark.parametrize("q", ["LCD亮线允收标准", "客户731024D的LCD亮线判定值", "LCD亮线的规格书"])
+def test_standards_never_turn_into_diagnosis(q):
+    from feishu_rag.diagnosis import requested
+    assert not public_query(q) and not requested(q)
