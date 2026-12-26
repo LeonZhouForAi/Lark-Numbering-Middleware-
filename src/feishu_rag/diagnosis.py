@@ -7,9 +7,10 @@ import unicodedata
 def requested(question):
     text = unicodedata.normalize("NFKC", question)
     return bool(re.search(
-        r"原因|成因|根因|排查|故障分析|异常分析|失效分析|不良分析|为何|怎么回事|为什么|"
+        r"风险点|工艺风险|制程风险|风险有哪些|哪些风险|隐患|原因|成因|根因|排查|故障分析|异常分析|失效分析|不良分析|为何|怎么回事|为什么|"
         r"(?:不良|气泡|黑屏|跳点|漏光|断触|故障|异常|失效).{0,18}(?:分析|解决|改善|处理|怎么办)", text
     ) and re.search(
+        r"变形|翘起|翘曲|高低差|不平|干涉|异响|回弹|安装耳|固定耳|挂耳|支耳|凸耳|折弯|起翘|超出SPEC|工艺|制程|"
         r"缺陷|不良|异常|故障|排查|失效|质量问题|气泡|黑屏|漏光|分层|跳点|断触|漂移|误触|"
         r"白斑|黑斑|亮斑|黄斑|起泡|鼓泡|翘边|断路|划伤|裂纹|脏污|残胶|溢胶|误报|漏检|闪屏|花屏|破损|偏高|偏低|超标|超差|NG|"
         r"虚焊|断线|开路|短路|脱胶|异物|亮点|暗点|翘边|偏移|反弹|不亮|失灵|色差|Mura|良率低|良率下降|良率波动", text, re.I
@@ -42,8 +43,17 @@ def _compact(value):
 
 def analyse(question, bodies, llm, unsafe, purpose):
     """Keep a single evidence id per complete row. Never mix fields from different hypotheses."""
+    prompt = _PROMPT
+    structural = re.search(r"凸耳|挂耳|安装耳|固定耳|支耳|折弯|翘曲|干涉", question)
+    if structural:
+        prompt += (
+            "结构件优先分析制造成形、搬运、装配各环节引入永久变形或受力变形的风险。"
+            "案例结构未知，原因从“若采用…”开始。每个原因单独写清假设前提。验证优先用现有良品与不良品、各工序前后数据或交叉装配，不要求改模、改设计。不允许同一变量既固定又改变。优先解释高度差、翘曲与配合干涉的关系。先查自由态，再查装配态。"
+            "材料及成形方式未知时必须写清适用前提，不假定金属冲压或塑胶注塑，不照搬专利改型。"
+            "仅保留与所问结构变形直接相关的机制，不能把漏光、异响等结果当成变形原因。"
+        )
     payload = {"问题": question, "资料": [{"id": i, "text": text} for i, text in enumerate(bodies, 1)]}
-    result = llm.complete_json(_PROMPT, json.dumps(payload, ensure_ascii=False), purpose=purpose, max_tokens=2000)
+    result = llm.complete_json(prompt, json.dumps(payload, ensure_ascii=False), purpose=purpose, max_tokens=2000)
     rows = result.get("causes") if isinstance(result, dict) else None
     if not isinstance(rows, list):
         return "", []
@@ -77,7 +87,13 @@ def analyse(question, bodies, llm, unsafe, purpose):
             continue
         if set(re.findall(r"\d+(?:\.\d+)?", "".join(values))) - set(re.findall(r"\d+(?:\.\d+)?", bodies[index - 1])):
             continue
-        seen.add(_compact(cause))
+        identity = _compact(cause)
+        if structural:
+            if re.search(r"保持.*(?:成形|成型)方式不变.*(?:改变|调整).*(?:成形|成型)方式", verify):
+                continue
+            if not cause.startswith(("若", "如", "当", "假设", "对于", "仅在")):
+                cause = "若实物结构与所引案例一致，" + cause
+        seen.add(identity)
         if index not in refs:
             refs.append(index)
         lines.append(f"{len(lines)+1}、可能原因（待验证）　{cause} [{refs.index(index)+1}]\n"
@@ -87,3 +103,19 @@ def analyse(question, bodies, llm, unsafe, purpose):
     if not lines:
         return "", []
     return "\n\n".join(lines) + "\n\n请用受控试样逐项验证，每次只改变一个因素。结果不支持时转查其他因素，勿直接调整量产参数。", refs
+
+
+def assembly_check(question):
+    """Use only local observations to suggest a check, without adding details to a search query."""
+    if not (re.search(r"凸耳|挂耳|安装耳|固定耳|支耳", question)
+            and re.search(r"高低|高.*低|高度|翘起|变形", question)):
+        return ""
+    board = "PCBA" if "PCBA" in question.upper() else "配合件"
+    checks = (
+        f"先确认凸耳材质和成形方式，按同一图纸基准复测左右耳各自高度及高度差。逐件对比来料自由态、装入{board}后、"
+        "锁紧后三个状态。若来料已超差，金属折弯件查模具左右定位与回弹，注塑件查两侧收缩与顶出变形。若锁紧后才超差，先查支撑、定位和锁附顺序。"
+    )
+    if "异响" in question and "干涉" in question:
+        cover = "与B Cover的" if re.search(r"B\s*Cover", question, re.I) else ""
+        checks += f"用合格件与异常件交叉装配，核对{board}翘起、{cover}接触印迹和异响是否随件转移。"
+    return checks

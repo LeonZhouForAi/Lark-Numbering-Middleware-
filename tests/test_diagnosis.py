@@ -90,3 +90,37 @@ def test_definition_not_diagnosis(case):
 def test_recognize_different_defects(q):
     from feishu_rag.diagnosis import requested
     assert requested(q)
+
+EAR = "产线反馈整机异响，目前发现PCBA与B Cover有干涉，背光凸耳变形导致PCBA翘起，背光凸耳尺寸目前一个高一个低，超出SPEC范围，背光凸耳的生产工艺会有哪些风险点？"
+
+
+@pytest.mark.parametrize("q", [EAR, "背光模组的挂耳折弯有哪些隐患？", "背光铁框安装耳高低差如何排查？",
+                               "BLU背板固定耳翘曲，制程风险有哪些？", "液晶显示模组支耳变形风险点"])
+def test_backlight_risk_routes_to_mechanical_analysis(q):
+    from feishu_rag.diagnosis import requested
+    from feishu_rag.network_answer import public_query
+    term = public_query(q)
+    assert requested(q) and "背板" in term and "凸耳" in term and "导光板" not in term
+    assert "PCBA" not in term and "Cover" not in term and "SPEC" not in term
+
+
+@pytest.mark.parametrize("q", ["汽车支架凸耳冲压有哪些风险点", "背光键盘安装耳变形怎么排查", "PCBA和B Cover干涉如何排查",
+                               "背光凸耳的客户图纸和判定值是什么", "背光模组安装耳的报价是多少"])
+def test_mechanical_terms_alone_do_not_unlock_web(q):
+    from feishu_rag.network_answer import public_query
+    assert not public_query(q)
+
+
+def test_original_risk_question_respects_privacy_and_keeps_case_local(case):
+    rag, web, llm = case
+    quote = "背板凸耳在组装过程中受力后容易变形"
+    web.fetch.return_value = [{"title": "显示背板、背光模组及显示装置", "snippet": quote + "，导致安装面不平。",
+                               "link": "https://example.org/lcd"}]
+    llm.complete_json.return_value = {"causes": [
+        dict(SAMPLE, quote=quote, cause=quote, check="查凸耳受力和压痕", verify="固定装配条件仅改变支撑，若高度差减小则支持",
+             improve="完善支撑定位")]}
+    answer = rag.answer(EAR).text
+    assert "可能原因" in answer and "验证方法" in answer and "PCBA" in answer
+    assert "PCBA" not in repr(web.fetch.call_args) + repr(llm.complete_json.call_args)
+    assert "Cover" not in repr(llm.complete_json.call_args)
+    assert all(word in answer for word in ("B Cover", "自由态", "锁紧后", "金属折弯件", "注塑件"))

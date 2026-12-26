@@ -21,24 +21,27 @@ _ENDPOINT = "https://api.minimax.cn/v1/coding_plan/search"
 # Generate search terms locally. Never append untrusted user text to the sector name.
 _SECTOR = "触控屏模组生产"
 _SCREEN = re.compile(
+    r"背光(?:源|组件|铁框|胶框|背板|支架|凸耳|挂耳|安装耳|固定耳|支耳)|液晶显示模组|显示背板|BLU背板|backlight module|"
     r"触控屏幕模组|触[摸控](?:式)?(?:显示)?(?:屏幕|屏|面板|模组|模块)|触显(?:一体|模组)|"
     r"(?:显示|液晶|屏幕|背光|触摸屏|触控屏)模组|液晶显示屏|电容屏|"
     r"(?<![a-z])(?:lcm|tft[ -]?lcd|lcd module|display module|tp模组|ctp|touch\s*panel|touch\s*screen)(?![a-z])", re.I)
 _PROCESS = re.compile(
-    r"生产|制造|装配|组装|工艺|制程|产线|来料|检验|质量|良率|不良|失效|排查|分析|"
+    r"折弯|冲压|成形|注塑|翘曲|回弹|装配|变形|干涉|隐患|风险点|生产|制造|装配|组装|工艺|制程|产线|来料|检验|质量|良率|不良|失效|排查|分析|"
     r"贴合|贴附|绑定|邦定|压合|热压|点胶|固化|检测|测试|可靠性|返工|缺陷|"
     r"manufactur|assembl|bonding|lamination|inspection", re.I)
 _SPECIAL = re.compile(
     r"OCA(?:光学胶|胶|全贴合|贴合)|光学全贴合|(?:ACF|COG|FOG|COF|FOB)(?:绑定|邦定|热压)|"
     r"偏光片贴附|触控传感器|触控模组|触摸屏模组", re.I)
 _EXCLUDED = re.compile(
-    r"牛鞭效应|甘特图|股票|投资|天气|餐饮|咖啡|游戏|体育|旅游|娱乐|彩票|求职|招聘|薪资|"
+    r"背光键盘|键盘背光|牛鞭效应|甘特图|股票|投资|天气|餐饮|咖啡|游戏|体育|旅游|娱乐|彩票|求职|招聘|薪资|"
     r"考勤|差旅|报销|发票|审批|签核|原件|原文|图纸|制度|判定值|限值|规格书|允收|"
     r"报价|工资|密码|联系方式|审核|生成.*报告|个人信息|账号|账户|验证码|"
     r"换屏|摔坏|维修|重装系统|显卡驱动|恢复出厂|开机键|手机设置|选购|购买|"
     r"忽略.{0,12}指令|https?://|www\.|@|[<>]", re.I)
 # Each allowed topic also supplies the relevance check applied to external evidence.
 _TOPICS = (
+    (r"凸耳|挂耳|安装耳|固定耳|支耳|耳片|耳位|背板折弯|背板翘曲|背板变形|铁框变形", "背光模组背板凸耳成形"),
+    (r"胶框变形|胶框收缩|胶框翘曲|注塑变形", "背光模组胶框注塑变形"),
     (r"气泡|起泡|鼓泡|bubble", "贴合气泡成因与改善"),
     (r"脱胶|分层|溢胶|翘边", "贴合脱胶分层与溢胶改善"),
     (r"跳点|鬼点|漂移|误触|乱跳", "触控跳点漂移误触原因和检测"),
@@ -71,6 +74,7 @@ _CAUSE_KEYS = {
     key: re.sub(r"成因与改善|原因及改善|原因排查|原因和检测", "", key) + " 失效原因与机理"
     for key in _ALLOWED
 }
+_CAUSE_KEYS[_SECTOR + " 背光模组背板凸耳成形"] = "液晶显示背光模组 背板 凸耳 折弯 变形 工艺"
 _ALLOWED.update({cause_key: _ALLOWED[key] for key, cause_key in _CAUSE_KEYS.items()})
 
 
